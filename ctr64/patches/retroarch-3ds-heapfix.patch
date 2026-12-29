@@ -1,0 +1,696 @@
+--- a/os/ctr/ctr_system.c
++++ b/os/ctr/ctr_system.c
+@@ -47,11 +47,30 @@
+ void (*__system_retAddr)(void);
+ 
+ Result __sync_init(void) __attribute__((weak));
++extern void ctr_linear_lock_init(void);
++
++static u32 ctr_query_commit_remaining(void)
++{
++   Handle lim = 0;
++   s64 lim_max = 0, lim_cur = 0;
++   ResourceLimitType lim_type = RESLIMIT_COMMIT;
++
++   if (R_SUCCEEDED(svcGetResourceLimit(&lim, CUR_PROCESS_HANDLE)))
++   {
++      svcGetResourceLimitLimitValues(&lim_max, lim, &lim_type, 1);
++      svcGetResourceLimitCurrentValues(&lim_cur, lim, &lim_type, 1);
++      svcCloseHandle(lim);
++      if (lim_max > lim_cur)
++         return (u32)(lim_max - lim_cur) & ~0xFFFu;
++   }
++   return 0;
++}
+ 
+ void __system_allocateHeaps(void)
+ {
+    extern char* fake_heap_end;
+    u32 tmp = 0;
++   u32 remaining = 0;
+ 
+    MemInfo stack_memInfo;
+    PageInfo stack_pageInfo;
+@@ -75,8 +94,35 @@
+    __heapBase  = 0x08000000;
+    __heap_size = 0;
+ 
+-   /* Allocate the linear heap */
+-   svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE);
++   /* Allocate the linear heap (step down in 1 MB chunks only if refused on small-RAM consoles) */
++   while (__linear_heap_size >= 0x200000u &&
++          R_FAILED(svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size,
++                MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
++   {
++      __linear_heap_size -= 0x100000u;
++   }
++
++   /* Pre-allocate remaining commit room as one contiguous application heap so
++    * adjacent virtual heap pages stay physically contiguous in FCRAM (matches
++    * libctru/standalone ctr64 and eliminates incremental _sbrk_r backwards FCRAM
++    * fragmentation). _sbrk_r can still grow past this via ctr_linear_free_pages(). */
++   remaining = ctr_query_commit_remaining();
++   {
++      const u32 heap_max = 0x13F00000u - __heapBase;
++      u32 heap_pre = remaining > heap_max ? heap_max : remaining;
++      while (heap_pre >= 0x100000u)
++      {
++         if (R_SUCCEEDED(svcControlMemory(&tmp, __heapBase, 0x0, heap_pre,
++               MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
++         {
++            __heap_size = heap_pre;
++            break;
++         }
++         heap_pre -= 0x100000u;
++      }
++   }
++
++   ctr_linear_lock_init();
+ 
+ #ifdef USE_CTRULIB_2
+    /* Mappable allocator init */
+--- a/os/ctr/ctr_memory.c
++++ b/os/ctr/ctr_memory.c
+@@ -102,7 +102,7 @@
+    s64 mem_used;
+    u32 app_memory = *((u32*)0x1FF80040);
+    svcGetSystemInfo(&mem_used, 0, 1);
+-   return app_memory - (u32)mem_used;
++   return app_memory > (u32)mem_used ? app_memory - (u32)mem_used : 0;
+ }
+ 
+ void ctr_request_free_pages(u32 pages)
+@@ -119,35 +119,39 @@
+ {
+    static u32 sbrk_top = 0;
+    u32 tmp;
+-   int diff;
+ 
+    if (!sbrk_top)
+       sbrk_top = __heapBase;
+ 
+-   diff = ((sbrk_top + incr + 0xFFF) & ~0xFFF)
+-      - (__heapBase + __heap_size);
++   if (incr > 0)
++   {
++      u32 next_top = sbrk_top + (u32)incr;
++      u32 needed;
+ 
+-   if (diff > 0)
+-   {
+-      ctr_request_free_pages(diff >> 12);
+-
+-      if (svcControlMemory(&tmp, __heapBase + __heap_size,
+-               0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE) < 0)
++      if (next_top < sbrk_top || next_top > 0x13F00000u)
+       {
+          ptr->_errno = ENOMEM;
+          return (caddr_t) -1;
+       }
++
++      needed = (next_top + 0xFFFu) & ~0xFFFu;
++      if (needed > __heapBase + __heap_size)
++      {
++         u32 diff = needed - (__heapBase + __heap_size);
++         ctr_request_free_pages(diff >> 12);
++
++         if (svcControlMemory(&tmp, __heapBase + __heap_size,
++                  0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE) < 0)
++         {
++            ptr->_errno = ENOMEM;
++            return (caddr_t) -1;
++         }
++         __heap_size += diff;
++      }
+    }
+ 
+-   __heap_size += diff;
+-
+-   while (diff < 0) {
+-      int size = -diff < 0x100000 ? -diff : 0x100000;
+-      diff += size;
+-      svcControlMemory(&tmp, __heapBase + __heap_size - diff,
+-            0x0, size, MEMOP_FREE, 0);
+-   }
+-
++   /* Keep pre-allocated contiguous heap mapped across negative incr (malloc_trim)
++    * so virtual heap pages remain physically contiguous in FCRAM. */
+    sbrk_top += incr;
+ 
+    return (caddr_t)(sbrk_top - incr);
+--- a/os/ctr/ctr_linear.c
++++ b/os/ctr/ctr_linear.c
+@@ -7,7 +7,11 @@
+  * have. Live allocations are found by address in an open-addressing
+  * table. List nodes come from slabs, so a walk of the list stays within
+  * a few cache lines, and a node a split or a free gives up is kept for
+- * the next one rather than going back to malloc. */
++ * the next one rather than going back to malloc.
++ *
++ * Thread-safe across 3DS cores via linear_lock; malloc/calloc/free are
++ * never invoked while holding linear_lock so _sbrk_r -> ctr_linear_free_pages
++ * (which runs under __malloc_lock) can never AB/BA deadlock. */
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -37,7 +41,6 @@
+    struct linear_block *prev;
+ } linear_block_t;
+ 
+-
+ /* addr 0 marks a free slot; the linear heap is never at 0 */
+ typedef struct
+ {
+@@ -47,13 +50,6 @@
+ 
+ extern u32 __linear_heap, __linear_heap_size;
+ 
+-/* The free blocks form a ring through end, a block at 0xFFFFFFFF that
+- * every allocation fits (a padded size and its alignment waste come to
+- * less than its 0xFFFFFFFF bytes) and that lies past every address, so
+- * neither a search nor a free needs to test for the end of the list: a
+- * search stops at end at the latest, a free goes in before it at the
+- * latest, and no chunk ends where it starts to join it. end.next is the
+- * first block and end.prev the last, end itself when there is none. */
+ static struct
+ {
+    linear_block_t  end;
+@@ -66,39 +62,69 @@
+    bool            ready;
+ } linear;
+ 
++static LightLock linear_lock;
++static bool      linear_lock_ready;
++
+ #define LINEAR_END (&linear.end)
+ 
++void ctr_linear_lock_init(void);
+ u32 ctr_get_linear_free(void);
+ u32 ctr_get_linear_unused(void);
+ void ctr_linear_free_pages(u32 pages);
+ void ctr_linear_get_stats(void);
+ 
+-/* ---- free list ---- */
+-
+-/* A slab of nodes, starting on a cache line so none straddles two,
+- * onto the spare list; the slabs last as long as the heap does */
+-static LINEAR_COLD linear_block_t *linear_slab_new(void)
+-{
+-   u32 i;
+-   linear_block_t *node;
+-   void **slab = (void**)malloc(sizeof(void*) + LINEAR_LINE - 1
+-         + LINEAR_SLAB * sizeof(linear_block_t));
+-   if (!slab)
+-      return NULL;
+-   *slab        = linear.slabs;
+-   linear.slabs = slab;
+-   node         = (linear_block_t*)(((uintptr_t)(slab + 1) + LINEAR_LINE - 1)
+-         & ~(uintptr_t)(LINEAR_LINE - 1));
+-   for (i = 0; i < LINEAR_SLAB - 1; i++)
+-      node[i].next = &node[i + 1];
+-   node[LINEAR_SLAB - 1].next = NULL;
+-   return node;
+-}
+-
+-static INLINE linear_block_t *linear_block_new(u32 base, u32 size)
++void ctr_linear_lock_init(void)
++{
++   if (!linear_lock_ready)
++   {
++      LightLock_Init(&linear_lock);
++      linear_lock_ready = true;
++   }
++}
++
++static INLINE void linear_lock_acquire(void)
++{
++   if (linear_lock_ready)
++      LightLock_Lock(&linear_lock);
++}
++
++static INLINE void linear_lock_release(void)
++{
++   if (linear_lock_ready)
++      LightLock_Unlock(&linear_lock);
++}
++
++/* ---- free list (called with linear_lock held; never calls malloc/free) ---- */
++
++static LINEAR_COLD void linear_ensure_spare_locked(void)
++{
++   while (!linear.spare || !linear.spare->next)
++   {
++      u32 i;
++      void **slab;
++      linear_block_t *node;
++
++      linear_lock_release();
++      slab = (void**)malloc(sizeof(void*) + LINEAR_LINE - 1
++            + LINEAR_SLAB * sizeof(linear_block_t));
++      linear_lock_acquire();
++      if (!slab)
++         return;
++      *slab        = linear.slabs;
++      linear.slabs = slab;
++      node         = (linear_block_t*)(((uintptr_t)(slab + 1) + LINEAR_LINE - 1)
++            & ~(uintptr_t)(LINEAR_LINE - 1));
++      for (i = 0; i < LINEAR_SLAB - 1; i++)
++         node[i].next = &node[i + 1];
++      node[LINEAR_SLAB - 1].next = linear.spare;
++      linear.spare = node;
++   }
++}
++
++static INLINE linear_block_t *linear_block_new_locked(u32 base, u32 size)
+ {
+    linear_block_t *b = linear.spare;
+-   if (!b && !(b = linear_slab_new()))
++   if (!b)
+       return NULL;
+    linear.spare = b->next;
+    b->base      = base;
+@@ -122,11 +148,6 @@
+    linear.spare  = b;
+ }
+ 
+-/* Takes size bytes aligned to mask + 1 from the first block they fit
+- * in; 0 when none has room. size is a multiple of mask + 1, so the
+- * alignment waste added to it cannot overflow. *got is what the
+- * allocation holds, which is more than size when no node was to be had
+- * for the tail. */
+ static u32 linear_take(u32 size, u32 mask, u32 *got)
+ {
+    linear_block_t *b = linear.end.next;
+@@ -153,12 +174,11 @@
+       b->size = waste;
+       if (rest)
+       {
+-         /* The tail goes back on the list after b */
+-         linear_block_t *n = linear_block_new(addr + size, rest);
++         linear_block_t *n = linear_block_new_locked(addr + size, rest);
+          if (n)
+             linear_block_link(n, b->next);
+          else
+-            *got += rest; /* no choice but to waste the space */
++            *got += rest;
+       }
+    }
+    return addr;
+@@ -172,21 +192,18 @@
+    {
+       if (b->base > addr)
+       {
+-         /* Joins the block it ends at, or goes in before it - before
+-          * end when it lies past the last block */
+          if (addr + size == b->base)
+          {
+             b->base  = addr;
+             b->size += size;
+          }
+-         else if ((n = linear_block_new(addr, size)))
++         else if ((n = linear_block_new_locked(addr, size)))
+             linear_block_link(n, b);
+          return;
+       }
+ 
+       if (b->base + b->size == addr)
+       {
+-         /* Joins the block before it, and then those it now reaches */
+          u32 end  = addr + size;
+          b->size += size;
+          while ((n = b->next)->base == end)
+@@ -208,7 +225,6 @@
+    return (h ^ (h >> 15)) & mask;
+ }
+ 
+-/* The slot holding addr, or the free one it would go in */
+ static INLINE u32 linear_live_slot(const linear_live_t *live, u32 mask,
+       u32 addr)
+ {
+@@ -218,40 +234,49 @@
+    return i;
+ }
+ 
+-static LINEAR_COLD bool linear_live_grow(void)
+-{
+-   u32 i;
+-   u32 old_mask = linear.live_mask;
+-   u32 mask     = old_mask * 2 + 1;
+-   linear_live_t *old  = linear.live;
+-   linear_live_t *live = (linear_live_t*)calloc(mask + 1, sizeof(*live));
+-
+-   if (!live)
+-      return false;
+-   for (i = 0; i <= old_mask; i++)
+-      if (old[i].addr)
+-         live[linear_live_slot(live, mask, old[i].addr)] = old[i];
+-   free(old);
+-   linear.live      = live;
+-   linear.live_mask = mask;
++static LINEAR_COLD bool linear_ensure_live_room_locked(void)
++{
++   while ((linear.live_count + 1) * 2 > linear.live_mask + 1)
++   {
++      u32 i;
++      u32 old_mask = linear.live_mask;
++      u32 mask     = old_mask * 2 + 1;
++      linear_live_t *live, *old;
++
++      linear_lock_release();
++      live = (linear_live_t*)calloc(mask + 1, sizeof(*live));
++      linear_lock_acquire();
++      if (!live)
++         return false;
++      if (linear.live_mask != old_mask)
++      {
++         linear_lock_release();
++         free(live);
++         linear_lock_acquire();
++         continue;
++      }
++      old = linear.live;
++      for (i = 0; i <= old_mask; i++)
++         if (old[i].addr)
++            live[linear_live_slot(live, mask, old[i].addr)] = old[i];
++      linear.live      = live;
++      linear.live_mask = mask;
++      linear_lock_release();
++      free(old);
++      linear_lock_acquire();
++   }
+    return true;
+ }
+ 
+-/* An address already live keeps what it holds */
+-static bool linear_live_add(u32 addr, u32 size)
+-{
+-   u32 i;
+-   if ((linear.live_count + 1) * 2 > linear.live_mask + 1
+-         && !linear_live_grow())
+-      return false;
+-   i = linear_live_slot(linear.live, linear.live_mask, addr);
++static void linear_live_add_locked(u32 addr, u32 size)
++{
++   u32 i = linear_live_slot(linear.live, linear.live_mask, addr);
+    if (!linear.live[i].addr)
+    {
+       linear.live[i].addr = addr;
+       linear.live[i].size = size;
+       linear.live_count++;
+    }
+-   return true;
+ }
+ 
+ static void linear_live_del(u32 i)
+@@ -260,7 +285,6 @@
+    u32 mask            = linear.live_mask;
+    u32 j               = i;
+ 
+-   /* Pulls back each entry after it that would no longer be found */
+    for (;;)
+    {
+       u32 k;
+@@ -279,19 +303,54 @@
+ 
+ /* ---- libctru's linear heap interface ---- */
+ 
+-static LINEAR_COLD bool linear_init(void)
+-{
+-   linear_block_t *b;
+-
+-   if (!(linear.live = (linear_live_t*)calloc(LINEAR_LIVE_MIN,
+-               sizeof(*linear.live))))
++static LINEAR_COLD bool linear_ensure_init(void)
++{
++   linear_live_t *live;
++   void **slab;
++   linear_block_t *node, *b;
++   u32 i;
++
++   linear_lock_acquire();
++   if (linear.ready)
++   {
++      linear_lock_release();
++      return true;
++   }
++   linear_lock_release();
++
++   live = (linear_live_t*)calloc(LINEAR_LIVE_MIN, sizeof(*live));
++   if (!live)
+       return false;
+-   if (!(b = linear_block_new(__linear_heap, __linear_heap_size)))
+-   {
+-      free(linear.live);
+-      linear.live = NULL;
++   slab = (void**)malloc(sizeof(void*) + LINEAR_LINE - 1
++         + LINEAR_SLAB * sizeof(linear_block_t));
++   if (!slab)
++   {
++      free(live);
+       return false;
+    }
++
++   linear_lock_acquire();
++   if (linear.ready)
++   {
++      linear_lock_release();
++      free(slab);
++      free(live);
++      return true;
++   }
++   *slab        = linear.slabs;
++   linear.slabs = slab;
++   node         = (linear_block_t*)(((uintptr_t)(slab + 1) + LINEAR_LINE - 1)
++         & ~(uintptr_t)(LINEAR_LINE - 1));
++   for (i = 0; i < LINEAR_SLAB - 1; i++)
++      node[i].next = &node[i + 1];
++   node[LINEAR_SLAB - 1].next = NULL;
++
++   b            = node;
++   linear.spare = b->next;
++   b->base      = __linear_heap;
++   b->size      = __linear_heap_size;
++
++   linear.live      = live;
+    linear.end.base  = 0xFFFFFFFFu;
+    linear.end.size  = 0xFFFFFFFFu;
+    linear.end.next  = LINEAR_END;
+@@ -300,6 +359,7 @@
+    linear.live_mask = LINEAR_LIVE_MIN - 1;
+    linear.maxaddr   = __linear_heap;
+    linear.ready     = true;
++   linear_lock_release();
+    return true;
+ }
+ 
+@@ -323,23 +383,35 @@
+       size = (size + mask) & ~mask;
+    }
+ 
+-   if (!linear.ready && !linear_init())
++   if (!linear.ready && !linear_ensure_init())
+       return NULL;
+ 
++   linear_lock_acquire();
++
++   if ((linear.live_count + 1) * 2 > linear.live_mask + 1
++         && !linear_ensure_live_room_locked())
++   {
++      linear_lock_release();
++      return NULL;
++   }
++
++   if (!linear.spare || !linear.spare->next)
++      linear_ensure_spare_locked();
++
+    if (!(addr = linear_take(size, mask, &got)))
++   {
++      linear_lock_release();
+       return NULL;
+-
+-   if (!linear_live_add(addr, got))
+-   {
+-      linear_give(addr, got);
+-      return NULL;
+-   }
++   }
++
++   linear_live_add_locked(addr, got);
+ 
+    if (linear.end.prev == LINEAR_END)
+       linear.maxaddr = __linear_heap + __linear_heap_size;
+    else if (linear.maxaddr < linear.end.prev->base)
+       linear.maxaddr = linear.end.prev->base;
+ 
++   linear_lock_release();
+    return (void*)(uintptr_t)addr;
+ }
+ 
+@@ -358,10 +430,18 @@
+ size_t linearGetSize(void *mem)
+ {
+    u32 i, addr = (u32)(uintptr_t)mem;
+-   if (!linear.ready || !addr)
++   size_t res = 0;
++   if (!addr)
+       return 0;
+-   i = linear_live_slot(linear.live, linear.live_mask, addr);
+-   return linear.live[i].addr ? linear.live[i].size : 0;
++   linear_lock_acquire();
++   if (linear.ready)
++   {
++      i = linear_live_slot(linear.live, linear.live_mask, addr);
++      if (linear.live[i].addr)
++         res = linear.live[i].size;
++   }
++   linear_lock_release();
++   return res;
+ }
+ 
+ void linearFree(void *mem)
+@@ -369,24 +449,39 @@
+    u32 i, addr = (u32)(uintptr_t)mem;
+    linear_live_t chunk;
+ 
+-   if (!linear.ready || !addr)
++   if (!addr)
+       return;
++   linear_lock_acquire();
++   if (!linear.ready)
++   {
++      linear_lock_release();
++      return;
++   }
++   if (!linear.spare)
++      linear_ensure_spare_locked();
+    i = linear_live_slot(linear.live, linear.live_mask, addr);
+    if (!linear.live[i].addr)
++   {
++      linear_lock_release();
+       return;
++   }
+    chunk = linear.live[i];
+    linear_live_del(i);
+    linear_give(chunk.addr, chunk.size);
++   linear_lock_release();
+ }
+ 
+ u32 linearSpaceFree(void)
+ {
+    u32 total = 0;
+    const linear_block_t *b;
+-   if (!linear.ready)
+-      return 0;
+-   for (b = linear.end.next; b != LINEAR_END; b = b->next)
+-      total += b->size;
++   linear_lock_acquire();
++   if (linear.ready)
++   {
++      for (b = linear.end.next; b != LINEAR_END; b = b->next)
++         total += b->size;
++   }
++   linear_lock_release();
+    return total;
+ }
+ 
+@@ -394,42 +489,76 @@
+ 
+ u32 ctr_get_linear_free(void)
+ {
+-   const linear_block_t *b = linear.end.prev;
++   u32 res = 0;
++   linear_lock_acquire();
++   {
++      const linear_block_t *b = linear.end.prev;
++      if (linear.ready && b != LINEAR_END && b->base + b->size == __linear_heap + __linear_heap_size)
++         res = b->size;
++   }
++   linear_lock_release();
++   return res;
++}
++
++u32 ctr_get_linear_unused(void)
++{
++   u32 res;
++   linear_lock_acquire();
++   res = __linear_heap + __linear_heap_size - linear.maxaddr;
++   linear_lock_release();
++   return res;
++}
++
++void ctr_linear_free_pages(u32 pages)
++{
++   u32 tmp, size;
++   linear_block_t *b;
++
++   linear_lock_acquire();
++   b = linear.end.prev;
+    if (!linear.ready || b == LINEAR_END || b->base + b->size != __linear_heap + __linear_heap_size)
+-      return 0;
+-   return b->size;
+-}
+-
+-u32 ctr_get_linear_unused(void)
+-{
+-   return __linear_heap + __linear_heap_size - linear.maxaddr;
+-}
+-
+-void ctr_linear_free_pages(u32 pages)
+-{
+-   u32 tmp, size;
+-   linear_block_t *b = linear.end.prev;
+-
+-   if (!linear.ready || b == LINEAR_END || b->base + b->size != __linear_heap + __linear_heap_size)
++   {
++      linear_lock_release();
+       return;
++   }
+ 
+    size = pages << 12;
+    if (size > b->size)
++   {
++      linear_lock_release();
+       return;
+-
+-   b->size           -= size;
++   }
++
++   b->size            -= size;
+    __linear_heap_size -= size;
++   if (!b->size)
++      linear_block_del(b);
+    svcControlMemory(&tmp, __linear_heap + __linear_heap_size, 0x0, size,
+          MEMOP_FREE, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
++   linear_lock_release();
+ }
+ 
+ void ctr_linear_get_stats(void)
+ {
+-   const linear_block_t *b = linear.end.prev;
++   linear_block_t last_copy;
++   bool has_last = false;
++   u32 free_sz = 0, unused_sz = 0;
++
++   linear_lock_acquire();
++   if (linear.ready && linear.end.prev != LINEAR_END)
++   {
++      last_copy = *linear.end.prev;
++      has_last = true;
++      if (last_copy.base + last_copy.size == __linear_heap + __linear_heap_size)
++         free_sz = last_copy.size;
++   }
++   unused_sz = __linear_heap + __linear_heap_size - linear.maxaddr;
++   linear_lock_release();
++
+    printf("last:\n");
+-   if (linear.ready && b != LINEAR_END)
+-      printf("0x%08X --> 0x%08X (0x%08X) \n", (unsigned)b->base,
+-            (unsigned)(b->base + b->size), (unsigned)b->size);
++   if (has_last)
++      printf("0x%08X --> 0x%08X (0x%08X) \n", (unsigned)last_copy.base,
++            (unsigned)(last_copy.base + last_copy.size), (unsigned)last_copy.size);
+    printf("free: 0x%08X unused: 0x%08X \n",
+-         (unsigned)ctr_get_linear_unused(), (unsigned)ctr_get_linear_free());
+-}
++         (unsigned)unused_sz, (unsigned)free_sz);
++}
