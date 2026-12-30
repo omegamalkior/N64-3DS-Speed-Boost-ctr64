@@ -1,189 +1,5 @@
---- a/os/ctr/ctr_system.c
-+++ b/os/ctr/ctr_system.c
-@@ -16,6 +16,12 @@
- #endif
- u32 __linear_heap_size = CTR_LINEAR_HEAP_SIZE;
- 
-+/* Keep 1 MiB of RESLIMIT_COMMIT unallocated for non-_sbrk_r kernel/service
-+ * allocations (NDSP/audio/APT/shared blocks), and ensure Old 3DS 64/80 MB
-+ * modes always leave at least half of available commit room for main heap. */
-+#define CTR_COMMIT_HEADROOM  0x00100000u
-+#define CTR_MIN_HEAP_RESERVE 0x00800000u
-+
- u32 __heap_size;
- u32 __linear_heap;
- u32 __heapBase;
-@@ -47,11 +53,30 @@
- void (*__system_retAddr)(void);
- 
- Result __sync_init(void) __attribute__((weak));
-+extern void ctr_linear_lock_init(void);
-+
-+static u32 ctr_query_commit_remaining(void)
-+{
-+   Handle lim = 0;
-+   s64 lim_max = 0, lim_cur = 0;
-+   ResourceLimitType lim_type = RESLIMIT_COMMIT;
-+
-+   if (R_SUCCEEDED(svcGetResourceLimit(&lim, CUR_PROCESS_HANDLE)))
-+   {
-+      svcGetResourceLimitLimitValues(&lim_max, lim, &lim_type, 1);
-+      svcGetResourceLimitCurrentValues(&lim_cur, lim, &lim_type, 1);
-+      svcCloseHandle(lim);
-+      if (lim_max > lim_cur)
-+         return (u32)(lim_max - lim_cur) & ~0xFFFu;
-+   }
-+   return 0;
-+}
- 
- void __system_allocateHeaps(void)
- {
-    extern char* fake_heap_end;
-    u32 tmp = 0;
-+   u32 remaining = 0;
- 
-    MemInfo stack_memInfo;
-    PageInfo stack_pageInfo;
-@@ -72,19 +97,65 @@
-    }
- 
-    /* setup the application heap */
--   __heapBase  = 0x08000000;
-+   __heapBase  = OS_HEAP_AREA_BEGIN;
-    __heap_size = 0;
- 
--   /* Allocate the linear heap */
--   svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE);
-+   /* Query remaining commit room BEFORE allocating the linear heap so small-RAM
-+    * consoles (Old 3DS 64/80 MB) never let linear heap starve main heap at boot. */
-+   remaining = ctr_query_commit_remaining();
-+   if (remaining > CTR_COMMIT_HEADROOM)
-+   {
-+      u32 avail = (remaining - CTR_COMMIT_HEADROOM) & ~0xFFFu;
-+      if (avail < __linear_heap_size + CTR_MIN_HEAP_RESERVE)
-+      {
-+         u32 max_lin = (avail / 2) & ~0xFFFFFu;
-+         if (max_lin < 0x200000u)
-+            max_lin = avail >= 0x200000u ? 0x200000u : (avail & ~0xFFFu);
-+         if (__linear_heap_size > max_lin)
-+            __linear_heap_size = max_lin;
-+      }
-+   }
-+
-+   /* Allocate the linear heap (step down in 1 MB chunks only if refused) */
-+   while (__linear_heap_size >= 0x200000u &&
-+          R_FAILED(svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size,
-+                MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
-+   {
-+      __linear_heap_size -= 0x100000u;
-+   }
-+
-+   /* Pre-allocate remaining commit room (minus CTR_COMMIT_HEADROOM) as one
-+    * contiguous application heap, clamped to real 3DS OS_HEAP_AREA_END, so
-+    * adjacent virtual heap pages stay physically contiguous in FCRAM.
-+    * _sbrk_r can still grow past this via ctr_linear_free_pages() if needed. */
-+   remaining = ctr_query_commit_remaining();
-+   if (remaining > CTR_COMMIT_HEADROOM)
-+   {
-+      const u32 heap_max = OS_HEAP_AREA_END - __heapBase;
-+      u32 heap_pre = (remaining - CTR_COMMIT_HEADROOM) & ~0xFFFu;
-+      if (heap_pre > heap_max)
-+         heap_pre = heap_max;
-+      while (heap_pre >= 0x100000u)
-+      {
-+         if (R_SUCCEEDED(svcControlMemory(&tmp, __heapBase, 0x0, heap_pre,
-+               MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
-+         {
-+            __heap_size = heap_pre;
-+            break;
-+         }
-+         heap_pre -= 0x100000u;
-+      }
-+   }
-+
-+   ctr_linear_lock_init();
- 
- #ifdef USE_CTRULIB_2
-    /* Mappable allocator init */
-    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
- #endif
- 
--   /* Set up newlib heap */
--   fake_heap_end = (char*)0x13F00000;
-+   /* Set up newlib heap within real 3DS OS_HEAP_AREA */
-+   fake_heap_end = (char*)OS_HEAP_AREA_END;
- }
- 
- void __attribute__((weak)) __libctru_init(void (*retAddr)(void))
---- a/os/ctr/ctr_memory.c
-+++ b/os/ctr/ctr_memory.c
-@@ -102,7 +102,7 @@
-    s64 mem_used;
-    u32 app_memory = *((u32*)0x1FF80040);
-    svcGetSystemInfo(&mem_used, 0, 1);
--   return app_memory - (u32)mem_used;
-+   return app_memory > (u32)mem_used ? app_memory - (u32)mem_used : 0;
- }
- 
- void ctr_request_free_pages(u32 pages)
-@@ -119,35 +119,39 @@
- {
-    static u32 sbrk_top = 0;
-    u32 tmp;
--   int diff;
- 
-    if (!sbrk_top)
-       sbrk_top = __heapBase;
- 
--   diff = ((sbrk_top + incr + 0xFFF) & ~0xFFF)
--      - (__heapBase + __heap_size);
-+   if (incr > 0)
-+   {
-+      u32 next_top = sbrk_top + (u32)incr;
-+      u32 needed;
- 
--   if (diff > 0)
--   {
--      ctr_request_free_pages(diff >> 12);
--
--      if (svcControlMemory(&tmp, __heapBase + __heap_size,
--               0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE) < 0)
-+      if (next_top < sbrk_top || next_top > OS_HEAP_AREA_END)
-       {
-          ptr->_errno = ENOMEM;
-          return (caddr_t) -1;
-       }
-+
-+      needed = (next_top + 0xFFFu) & ~0xFFFu;
-+      if (needed > __heapBase + __heap_size)
-+      {
-+         u32 diff = needed - (__heapBase + __heap_size);
-+         ctr_request_free_pages(diff >> 12);
-+
-+         if (svcControlMemory(&tmp, __heapBase + __heap_size,
-+                  0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE) < 0)
-+         {
-+            ptr->_errno = ENOMEM;
-+            return (caddr_t) -1;
-+         }
-+         __heap_size += diff;
-+      }
-    }
- 
--   __heap_size += diff;
--
--   while (diff < 0) {
--      int size = -diff < 0x100000 ? -diff : 0x100000;
--      diff += size;
--      svcControlMemory(&tmp, __heapBase + __heap_size - diff,
--            0x0, size, MEMOP_FREE, 0);
--   }
--
-+   /* Keep pre-allocated contiguous heap mapped across negative incr (malloc_trim)
-+    * so virtual heap pages remain physically contiguous in FCRAM. */
-    sbrk_top += incr;
- 
-    return (caddr_t)(sbrk_top - incr);
+diff --git a/os/ctr/ctr_linear.c b/os/ctr/ctr_linear.c
+index dd21a65..1f03f32 100644
 --- a/os/ctr/ctr_linear.c
 +++ b/os/ctr/ctr_linear.c
 @@ -7,7 +7,11 @@
@@ -199,7 +15,7 @@
  
  #include <stdio.h>
  #include <stdlib.h>
-@@ -37,7 +41,6 @@
+@@ -37,7 +41,6 @@ typedef struct linear_block
     struct linear_block *prev;
  } linear_block_t;
  
@@ -207,7 +23,7 @@
  /* addr 0 marks a free slot; the linear heap is never at 0 */
  typedef struct
  {
-@@ -47,13 +50,6 @@
+@@ -47,13 +50,6 @@ typedef struct
  
  extern u32 __linear_heap, __linear_heap_size;
  
@@ -221,7 +37,7 @@
  static struct
  {
     linear_block_t  end;
-@@ -66,39 +62,69 @@
+@@ -66,39 +62,89 @@ static struct
     bool            ready;
  } linear;
  
@@ -237,11 +53,31 @@
  void ctr_linear_get_stats(void);
  
 -/* ---- free list ---- */
--
++#ifdef CTR_HOST_UNIT_TEST
++void ctr_test_reset_linear(void)
++{
++   while (linear.slabs)
++   {
++      void **s = (void**)linear.slabs;
++      linear.slabs = *s;
++      free(s);
++   }
++   free(linear.live);
++   linear.live       = NULL;
++   linear.spare      = NULL;
++   linear.live_mask  = 0;
++   linear.live_count = 0;
++   linear.maxaddr    = 0;
++   linear.ready      = false;
++   linear_lock_ready = false;
++}
++#endif
+ 
 -/* A slab of nodes, starting on a cache line so none straddles two,
 - * onto the spare list; the slabs last as long as the heap does */
 -static LINEAR_COLD linear_block_t *linear_slab_new(void)
--{
++void ctr_linear_lock_init(void)
+ {
 -   u32 i;
 -   linear_block_t *node;
 -   void **slab = (void**)malloc(sizeof(void*) + LINEAR_LINE - 1
@@ -256,11 +92,6 @@
 -      node[i].next = &node[i + 1];
 -   node[LINEAR_SLAB - 1].next = NULL;
 -   return node;
--}
--
--static INLINE linear_block_t *linear_block_new(u32 base, u32 size)
-+void ctr_linear_lock_init(void)
-+{
 +   if (!linear_lock_ready)
 +   {
 +      LightLock_Init(&linear_lock);
@@ -272,8 +103,9 @@
 +{
 +   if (linear_lock_ready)
 +      LightLock_Lock(&linear_lock);
-+}
-+
+ }
+ 
+-static INLINE linear_block_t *linear_block_new(u32 base, u32 size)
 +static INLINE void linear_lock_release(void)
 +{
 +   if (linear_lock_ready)
@@ -315,7 +147,7 @@
        return NULL;
     linear.spare = b->next;
     b->base      = base;
-@@ -122,11 +148,6 @@
+@@ -122,11 +168,6 @@ static INLINE void linear_block_del(linear_block_t *b)
     linear.spare  = b;
  }
  
@@ -327,7 +159,7 @@
  static u32 linear_take(u32 size, u32 mask, u32 *got)
  {
     linear_block_t *b = linear.end.next;
-@@ -153,12 +174,11 @@
+@@ -153,12 +194,11 @@ static u32 linear_take(u32 size, u32 mask, u32 *got)
        b->size = waste;
        if (rest)
        {
@@ -342,7 +174,7 @@
        }
     }
     return addr;
-@@ -172,21 +192,18 @@
+@@ -172,21 +212,18 @@ static void linear_give(u32 addr, u32 size)
     {
        if (b->base > addr)
        {
@@ -365,7 +197,7 @@
           u32 end  = addr + size;
           b->size += size;
           while ((n = b->next)->base == end)
-@@ -208,7 +225,6 @@
+@@ -208,7 +245,6 @@ static INLINE u32 linear_live_home(u32 addr, u32 mask)
     return (h ^ (h >> 15)) & mask;
  }
  
@@ -373,12 +205,13 @@
  static INLINE u32 linear_live_slot(const linear_live_t *live, u32 mask,
        u32 addr)
  {
-@@ -218,40 +234,49 @@
+@@ -218,40 +254,49 @@ static INLINE u32 linear_live_slot(const linear_live_t *live, u32 mask,
     return i;
  }
  
 -static LINEAR_COLD bool linear_live_grow(void)
--{
++static LINEAR_COLD bool linear_ensure_live_room_locked(void)
+ {
 -   u32 i;
 -   u32 old_mask = linear.live_mask;
 -   u32 mask     = old_mask * 2 + 1;
@@ -393,8 +226,6 @@
 -   free(old);
 -   linear.live      = live;
 -   linear.live_mask = mask;
-+static LINEAR_COLD bool linear_ensure_live_room_locked(void)
-+{
 +   while ((linear.live_count + 1) * 2 > linear.live_mask + 1)
 +   {
 +      u32 i;
@@ -429,14 +260,13 @@
  
 -/* An address already live keeps what it holds */
 -static bool linear_live_add(u32 addr, u32 size)
--{
++static void linear_live_add_locked(u32 addr, u32 size)
+ {
 -   u32 i;
 -   if ((linear.live_count + 1) * 2 > linear.live_mask + 1
 -         && !linear_live_grow())
 -      return false;
 -   i = linear_live_slot(linear.live, linear.live_mask, addr);
-+static void linear_live_add_locked(u32 addr, u32 size)
-+{
 +   u32 i = linear_live_slot(linear.live, linear.live_mask, addr);
     if (!linear.live[i].addr)
     {
@@ -448,7 +278,7 @@
  }
  
  static void linear_live_del(u32 i)
-@@ -260,7 +285,6 @@
+@@ -260,7 +305,6 @@ static void linear_live_del(u32 i)
     u32 mask            = linear.live_mask;
     u32 j               = i;
  
@@ -456,28 +286,31 @@
     for (;;)
     {
        u32 k;
-@@ -279,27 +303,71 @@
+@@ -279,27 +323,76 @@ static void linear_live_del(u32 i)
  
  /* ---- libctru's linear heap interface ---- */
  
 -static LINEAR_COLD bool linear_init(void)
--{
--   linear_block_t *b;
--
--   if (!(linear.live = (linear_live_t*)calloc(LINEAR_LIVE_MIN,
--               sizeof(*linear.live))))
 +static LINEAR_COLD bool linear_ensure_init(void)
-+{
+ {
+-   linear_block_t *b;
 +   linear_live_t *live;
 +   void **slab;
 +   linear_block_t *node, *b;
 +   u32 i;
-+
+ 
+-   if (!(linear.live = (linear_live_t*)calloc(LINEAR_LIVE_MIN,
+-               sizeof(*linear.live))))
 +   linear_lock_acquire();
 +   if (linear.ready)
 +   {
 +      linear_lock_release();
 +      return true;
++   }
++   if (!__linear_heap || !__linear_heap_size)
++   {
++      linear_lock_release();
++      return false;
 +   }
 +   linear_lock_release();
 +
@@ -485,13 +318,12 @@
 +   if (!live)
        return false;
 -   if (!(b = linear_block_new(__linear_heap, __linear_heap_size)))
--   {
--      free(linear.live);
--      linear.live = NULL;
 +   slab = (void**)malloc(sizeof(void*) + LINEAR_LINE - 1
 +         + LINEAR_SLAB * sizeof(linear_block_t));
 +   if (!slab)
-+   {
+    {
+-      free(linear.live);
+-      linear.live = NULL;
 +      free(live);
        return false;
     }
@@ -503,6 +335,13 @@
 +      free(slab);
 +      free(live);
 +      return true;
++   }
++   if (!__linear_heap || !__linear_heap_size)
++   {
++      linear_lock_release();
++      free(slab);
++      free(live);
++      return false;
 +   }
 +   *slab        = linear.slabs;
 +   linear.slabs = slab;
@@ -516,20 +355,12 @@
     linear.end.size  = 0xFFFFFFFFu;
     linear.end.next  = LINEAR_END;
     linear.end.prev  = LINEAR_END;
--   linear_block_link(b, LINEAR_END);
 +
-+   if (__linear_heap_size > 0)
-+   {
-+      b            = node;
-+      linear.spare = b->next;
-+      b->base      = __linear_heap;
-+      b->size      = __linear_heap_size;
-+      linear_block_link(b, LINEAR_END);
-+   }
-+   else
-+   {
-+      linear.spare = node;
-+   }
++   b            = node;
++   linear.spare = b->next;
++   b->base      = __linear_heap;
++   b->size      = __linear_heap_size;
+    linear_block_link(b, LINEAR_END);
 +
 +   linear.live      = live;
     linear.live_mask = LINEAR_LIVE_MIN - 1;
@@ -539,11 +370,12 @@
     return true;
  }
  
-@@ -323,23 +391,58 @@
+@@ -323,23 +416,58 @@ void *linearMemAlign(size_t len, size_t alignment)
        size = (size + mask) & ~mask;
     }
  
 -   if (!linear.ready && !linear_init())
+-      return NULL;
 +   linear_lock_acquire();
 +   if (!linear.ready)
 +   {
@@ -552,7 +384,8 @@
 +         return NULL;
 +      linear_lock_acquire();
 +   }
-+
+ 
+-   if (!(addr = linear_take(size, mask, &got)))
 +   /* Re-check both table room and spare nodes together under linear_lock so
 +    * dropping the lock for one allocation can never invalidate the other. */
 +   for (;;)
@@ -582,20 +415,16 @@
        return NULL;
 +   }
  
-    if (!(addr = linear_take(size, mask, &got)))
-+   {
+-   if (!linear_live_add(addr, got))
++   if (!(addr = linear_take(size, mask, &got)))
+    {
+-      linear_give(addr, got);
 +      linear_lock_release();
        return NULL;
--
--   if (!linear_live_add(addr, got))
--   {
--      linear_give(addr, got);
--      return NULL;
--   }
-+   }
-+
-+   linear_live_add_locked(addr, got);
+    }
  
++   linear_live_add_locked(addr, got);
++
     if (linear.end.prev == LINEAR_END)
        linear.maxaddr = __linear_heap + __linear_heap_size;
     else if (linear.maxaddr < linear.end.prev->base)
@@ -605,7 +434,7 @@
     return (void*)(uintptr_t)addr;
  }
  
-@@ -358,10 +461,18 @@
+@@ -358,10 +486,18 @@ void *linearRealloc(void *mem, size_t len)
  size_t linearGetSize(void *mem)
  {
     u32 i, addr = (u32)(uintptr_t)mem;
@@ -627,18 +456,18 @@
  }
  
  void linearFree(void *mem)
-@@ -369,24 +480,41 @@
+@@ -369,24 +505,41 @@ void linearFree(void *mem)
     u32 i, addr = (u32)(uintptr_t)mem;
     linear_live_t chunk;
  
 -   if (!linear.ready || !addr)
 +   if (!addr)
-       return;
++      return;
 +   linear_lock_acquire();
 +   if (!linear.ready)
 +   {
 +      linear_lock_release();
-+      return;
+       return;
 +   }
 +   if (!linear.spare)
 +      linear_ensure_spare_locked();
@@ -663,7 +492,7 @@
 -      return 0;
 -   for (b = linear.end.next; b != LINEAR_END; b = b->next)
 -      total += b->size;
-+      total = __linear_heap_size;
++      total = __linear_heap ? __linear_heap_size : 0;
 +   else
 +   {
 +      for (b = linear.end.next; b != LINEAR_END; b = b->next)
@@ -673,7 +502,7 @@
     return total;
  }
  
-@@ -394,42 +522,116 @@
+@@ -394,42 +547,120 @@ u32 linearSpaceFree(void)
  
  u32 ctr_get_linear_free(void)
  {
@@ -684,7 +513,7 @@
 +   u32 res = 0;
 +   linear_lock_acquire();
 +   if (!linear.ready)
-+      res = __linear_heap_size;
++      res = __linear_heap ? __linear_heap_size : 0;
 +   else
 +   {
 +      const linear_block_t *b = linear.end.prev;
@@ -701,7 +530,7 @@
 +   u32 res = 0;
 +   linear_lock_acquire();
 +   if (!linear.ready)
-+      res = __linear_heap_size;
++      res = __linear_heap ? __linear_heap_size : 0;
 +   else
 +   {
 +      u32 top = __linear_heap + __linear_heap_size;
@@ -714,29 +543,28 @@
  
  void ctr_linear_free_pages(u32 pages)
  {
-    u32 tmp, size;
+-   u32 tmp, size;
 -   linear_block_t *b = linear.end.prev;
--
--   if (!linear.ready || b == LINEAR_END || b->base + b->size != __linear_heap + __linear_heap_size)
++   u32 tmp, size, new_size;
 +   linear_block_t *b;
-+
-+   linear_lock_acquire();
-+   size = pages << 12;
-+   if (!size)
-+   {
-+      linear_lock_release();
+ 
+-   if (!linear.ready || b == LINEAR_END || b->base + b->size != __linear_heap + __linear_heap_size)
++   if (pages == 0 || pages >= (1u << 20))
        return;
--
--   size = pages << 12;
-+   }
+ 
+    size = pages << 12;
++   linear_lock_acquire();
 +
 +   if (!linear.ready)
 +   {
-+      if (size <= __linear_heap_size)
++      if (__linear_heap != 0 && size <= __linear_heap_size)
 +      {
-+         __linear_heap_size -= size;
-+         svcControlMemory(&tmp, __linear_heap + __linear_heap_size, 0x0, size,
-+               MEMOP_FREE, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
++         new_size = __linear_heap_size - size;
++         if (R_SUCCEEDED(svcControlMemory(&tmp, __linear_heap + new_size, 0x0, size,
++               MEMOP_FREE, (MemPerm)0)))
++         {
++            __linear_heap_size = new_size;
++         }
 +      }
 +      linear_lock_release();
 +      return;
@@ -753,18 +581,23 @@
 +   {
 +      linear_lock_release();
        return;
--
--   b->size           -= size;
 +   }
-+
-+   b->size            -= size;
-    __linear_heap_size -= size;
-+   if (linear.maxaddr > __linear_heap + __linear_heap_size)
-+      linear.maxaddr = __linear_heap + __linear_heap_size;
-+   if (!b->size)
-+      linear_block_del(b);
-    svcControlMemory(&tmp, __linear_heap + __linear_heap_size, 0x0, size,
-          MEMOP_FREE, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
+ 
+-   b->size           -= size;
+-   __linear_heap_size -= size;
+-   svcControlMemory(&tmp, __linear_heap + __linear_heap_size, 0x0, size,
+-         MEMOP_FREE, (MemPerm)(MEMPERM_READ | MEMPERM_WRITE));
++   new_size = __linear_heap_size - size;
++   if (R_SUCCEEDED(svcControlMemory(&tmp, __linear_heap + new_size, 0x0, size,
++         MEMOP_FREE, (MemPerm)0)))
++   {
++      b->size            -= size;
++      __linear_heap_size  = new_size;
++      if (linear.maxaddr > __linear_heap + __linear_heap_size)
++         linear.maxaddr = __linear_heap + __linear_heap_size;
++      if (!b->size)
++         linear_block_del(b);
++   }
 +   linear_lock_release();
  }
  
@@ -789,7 +622,7 @@
 +      if (top > linear.maxaddr)
 +         unused_sz = top - linear.maxaddr;
 +   }
-+   else
++   else if (__linear_heap)
 +   {
 +      free_sz   = __linear_heap_size;
 +      unused_sz = __linear_heap_size;
@@ -805,6 +638,394 @@
 +            (unsigned)(last_copy.base + last_copy.size), (unsigned)last_copy.size);
     printf("free: 0x%08X unused: 0x%08X \n",
 -         (unsigned)ctr_get_linear_unused(), (unsigned)ctr_get_linear_free());
--}
 +         (unsigned)unused_sz, (unsigned)free_sz);
+ }
+diff --git a/os/ctr/ctr_memory.c b/os/ctr/ctr_memory.c
+index c6d3d71..bef5584 100644
+--- a/os/ctr/ctr_memory.c
++++ b/os/ctr/ctr_memory.c
+@@ -1,4 +1,5 @@
+ #include <3ds.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #include <errno.h>
+ #include <sys/types.h>
+@@ -14,8 +15,18 @@ extern u32 __stacksize__;
+ u32 ctr_get_linear_free(void);
+ u32 ctr_get_linear_unused(void);
+ 
++#ifdef CTR_HOST_UNIT_TEST
++extern u32 ctr_test_get_stack_free(void);
++extern u32 ctr_test_get_app_memory(void);
++static u32 ctr_sbrk_top_val = 0;
++void ctr_test_reset_sbrk(void) { ctr_sbrk_top_val = 0; }
++#endif
++
+ u32 ctr_get_stack_free(void)
+ {
++#ifdef CTR_HOST_UNIT_TEST
++   return ctr_test_get_stack_free();
++#else
+    extern u32 __stack_bottom;
+    uint32_t* stack_bottom_current = (u32*)__stack_bottom;
+ 
+@@ -23,6 +34,7 @@ u32 ctr_get_stack_free(void)
+    stack_bottom_current--;
+ 
+    return ((u32)stack_bottom_current - __stack_bottom);
++#endif
+ }
+ 
+ u32 ctr_get_stack_usage(void)
+@@ -39,13 +51,14 @@ void ctr_free_pages(u32 pages)
+ {
+    u32 linear_free_pages;
+    u32 stack_free, stack_usage, stack_free_pages;
++   u32 stack_used_pages, stack_avail_pages;
+ 
+    if (!pages)
+       return;
+ 
+    linear_free_pages    = ctr_get_linear_free() >> 12;
+ 
+-   if ((ctr_get_linear_unused() >> 12) > pages + 0x100)
++   if (pages <= (UINT32_MAX - 0x100u) && (ctr_get_linear_unused() >> 12) > pages + 0x100u)
+       return ctr_linear_free_pages(pages);
+ 
+ #if 0
+@@ -63,15 +76,16 @@ void ctr_free_pages(u32 pages)
+       : stack_free;
+ 
+    stack_free_pages     = stack_free >> 12;
++   stack_used_pages     = stack_usage >> 12;
++   stack_avail_pages    = stack_free_pages > stack_used_pages
++      ? stack_free_pages - stack_used_pages
++      : 0;
+ 
+-   if (linear_free_pages + (stack_free_pages - (stack_usage >> 12)) > pages)
++   if (linear_free_pages + stack_avail_pages >= pages)
+    {
+-      stack_free_pages -= (stack_usage >> 12);
+-      stack_free_pages  = stack_free_pages > pages ? pages : stack_free_pages;
++      stack_free_pages  = stack_avail_pages > pages ? pages : stack_avail_pages;
+       linear_free_pages = pages - stack_free_pages;
+    }
+-   else if (linear_free_pages + stack_free_pages > pages)
+-      stack_free_pages = pages - linear_free_pages;
+    else
+       return;
+ 
+@@ -81,13 +95,14 @@ void ctr_free_pages(u32 pages)
+    if (stack_free_pages)
+    {
+       u32 tmp;
+-      svcControlMemory(&tmp, __stack_bottom,
+-            0x0,
+-            stack_free_pages << 12,
+-            MEMOP_FREE, MEMPERM_READ | MEMPERM_WRITE);
+-      __stack_bottom     += stack_free_pages << 12;
+-      __stack_size_extra -= stack_free_pages << 12;
+-      __stacksize__      -= stack_free_pages << 12;
++      u32 sz = stack_free_pages << 12;
++      if (R_SUCCEEDED(svcControlMemory(&tmp, __stack_bottom,
++            0x0, sz, MEMOP_FREE, (MemPerm)0)))
++      {
++         __stack_bottom     += sz;
++         __stack_size_extra -= sz;
++         __stacksize__      -= sz;
++      }
+ #if 0
+       printf("s:0x%08X-->0x%08X(-0x%08X) \n", stack_free,
+             stack_free - (stack_free_pages << 12),
+@@ -99,10 +114,15 @@ void ctr_free_pages(u32 pages)
+ 
+ u32 ctr_get_free_space(void)
+ {
+-   s64 mem_used;
++   s64 mem_used = 0;
++#ifdef CTR_HOST_UNIT_TEST
++   u32 app_memory = ctr_test_get_app_memory();
++#else
+    u32 app_memory = *((u32*)0x1FF80040);
+-   svcGetSystemInfo(&mem_used, 0, 1);
+-   return app_memory - (u32)mem_used;
++#endif
++   if (R_FAILED(svcGetSystemInfo(&mem_used, 0, 1)) || mem_used < 0)
++      return 0;
++   return app_memory > (u32)mem_used ? app_memory - (u32)mem_used : 0;
+ }
+ 
+ void ctr_request_free_pages(u32 pages)
+@@ -117,38 +137,64 @@ void ctr_request_free_pages(u32 pages)
+ 
+ void* _sbrk_r(struct _reent *ptr, ptrdiff_t incr)
+ {
++#ifndef CTR_HOST_UNIT_TEST
+    static u32 sbrk_top = 0;
++#else
++   #define sbrk_top ctr_sbrk_top_val
++#endif
+    u32 tmp;
+-   int diff;
+ 
+    if (!sbrk_top)
+       sbrk_top = __heapBase;
+ 
+-   diff = ((sbrk_top + incr + 0xFFF) & ~0xFFF)
+-      - (__heapBase + __heap_size);
++   if (incr < 0)
++   {
++      uint64_t dec64 = (uint64_t)(-(int64_t)incr);
++      if (sbrk_top < __heapBase || dec64 > (uint64_t)(sbrk_top - __heapBase))
++      {
++         ptr->_errno = EINVAL;
++         return (caddr_t) -1;
++      }
++      {
++         u32 prev_top = sbrk_top;
++         sbrk_top -= (u32)dec64;
++         return (caddr_t)(uintptr_t)prev_top;
++      }
++   }
+ 
+-   if (diff > 0)
++   if (incr > 0)
+    {
+-      ctr_request_free_pages(diff >> 12);
++      uint64_t next64 = (uint64_t)sbrk_top + (uint64_t)incr;
++      u32 needed;
+ 
+-      if (svcControlMemory(&tmp, __heapBase + __heap_size,
+-               0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE) < 0)
++      if (next64 > (uint64_t)OS_HEAP_AREA_END)
+       {
+          ptr->_errno = ENOMEM;
+          return (caddr_t) -1;
+       }
+-   }
+-
+-   __heap_size += diff;
+ 
+-   while (diff < 0) {
+-      int size = -diff < 0x100000 ? -diff : 0x100000;
+-      diff += size;
+-      svcControlMemory(&tmp, __heapBase + __heap_size - diff,
+-            0x0, size, MEMOP_FREE, 0);
++      needed = ((u32)next64 + 0xFFFu) & ~0xFFFu;
++      if (needed > __heapBase + __heap_size)
++      {
++         u32 diff = needed - (__heapBase + __heap_size);
++         ctr_request_free_pages(diff >> 12);
++
++         if (R_FAILED(svcControlMemory(&tmp, __heapBase + __heap_size,
++                  0x0, diff, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
++         {
++            ptr->_errno = ENOMEM;
++            return (caddr_t) -1;
++         }
++         __heap_size += diff;
++      }
+    }
+ 
+-   sbrk_top += incr;
++   /* Keep pre-allocated contiguous heap mapped across negative incr (malloc_trim)
++    * so virtual heap pages remain physically contiguous in FCRAM. */
++   sbrk_top += (u32)incr;
+ 
+-   return (caddr_t)(sbrk_top - incr);
++   return (caddr_t)(uintptr_t)(sbrk_top - (u32)incr);
++#ifdef CTR_HOST_UNIT_TEST
++   #undef sbrk_top
++#endif
+ }
+diff --git a/os/ctr/ctr_system.c b/os/ctr/ctr_system.c
+index f0b088a..90b791c 100644
+--- a/os/ctr/ctr_system.c
++++ b/os/ctr/ctr_system.c
+@@ -12,10 +12,16 @@
+ /* Global variables */
+ u32 __stacksize__      = 0x00400000;
+ #ifndef CTR_LINEAR_HEAP_SIZE
+-#define CTR_LINEAR_HEAP_SIZE 0x01000000
++#define CTR_LINEAR_HEAP_SIZE 0x02000000
+ #endif
+ u32 __linear_heap_size = CTR_LINEAR_HEAP_SIZE;
+ 
++/* Keep 1 MiB of RESLIMIT_COMMIT unallocated for non-_sbrk_r kernel/service
++ * allocations (NDSP/audio/APT/shared blocks), and ensure Old 3DS 64/80 MB
++ * modes always leave at least half of available commit room for main heap. */
++#define CTR_COMMIT_HEADROOM  0x00100000u
++#define CTR_MIN_HEAP_RESERVE 0x00800000u
++
+ u32 __heap_size;
+ u32 __linear_heap;
+ u32 __heapBase;
+@@ -47,16 +53,42 @@ int __libctru_gtod(struct _reent* ptr,
+ void (*__system_retAddr)(void);
+ 
+ Result __sync_init(void) __attribute__((weak));
++extern void ctr_linear_lock_init(void);
++
++static u32 ctr_query_commit_remaining(void)
++{
++   Handle lim = 0;
++   s64 lim_max = 0, lim_cur = 0;
++   ResourceLimitType lim_type = RESLIMIT_COMMIT;
++   u32 rem = 0;
++
++   if (R_SUCCEEDED(svcGetResourceLimit(&lim, CUR_PROCESS_HANDLE)))
++   {
++      if (R_SUCCEEDED(svcGetResourceLimitLimitValues(&lim_max, lim, &lim_type, 1)) &&
++          R_SUCCEEDED(svcGetResourceLimitCurrentValues(&lim_cur, lim, &lim_type, 1)) &&
++          lim_max > lim_cur)
++      {
++         rem = (u32)(lim_max - lim_cur) & ~0xFFFu;
++      }
++      svcCloseHandle(lim);
++   }
++   return rem;
 +}
+ 
+ void __system_allocateHeaps(void)
+ {
+    extern char* fake_heap_end;
+    u32 tmp = 0;
++   u32 remaining = 0;
+ 
+    MemInfo stack_memInfo;
+    PageInfo stack_pageInfo;
+ 
++#ifndef CTR_HOST_UNIT_TEST
+    register u32 sp_val __asm__("sp");
++#else
++   u32 sp_val = 0x10000000u;
++#endif
+ 
+    svcQueryMemory(&stack_memInfo, &stack_pageInfo, sp_val);
+ 
+@@ -67,26 +99,112 @@ void __system_allocateHeaps(void)
+ 
+    if (__stack_size_extra)
+    {
+-      svcControlMemory(&tmp, __stack_bottom, 0x0, __stack_size_extra, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE);
+-      memset((void*)__stack_bottom, 0xFC, __stack_size_extra);
++      if (R_SUCCEEDED(svcControlMemory(&tmp, __stack_bottom, 0x0, __stack_size_extra,
++            MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
++      {
++         memset((void*)(uintptr_t)__stack_bottom, 0xFC, __stack_size_extra);
++      }
++      else
++      {
++         __stack_bottom     = stack_memInfo.base_addr;
++         __stacksize__      = stack_memInfo.size;
++         __stack_size_extra = 0;
++      }
+    }
+ 
+    /* setup the application heap */
+-   __heapBase  = 0x08000000;
+-   __heap_size = 0;
++   __heapBase    = OS_HEAP_AREA_BEGIN;
++   __heap_size   = 0;
++   __linear_heap = 0;
++
++   /* Query remaining commit room BEFORE allocating the linear heap so small-RAM
++    * consoles (Old 3DS 64/80 MB) never let linear heap starve main heap at boot. */
++   remaining = ctr_query_commit_remaining();
++   if (remaining > 0)
++   {
++      if (remaining <= CTR_COMMIT_HEADROOM)
++      {
++         __linear_heap_size = 0;
++      }
++      else
++      {
++         u32 avail = (remaining - CTR_COMMIT_HEADROOM) & ~0xFFFu;
++         if (avail < 0x200000u)
++         {
++            __linear_heap_size = 0;
++         }
++         else if (avail < __linear_heap_size + CTR_MIN_HEAP_RESERVE)
++         {
++            u32 max_lin = (avail / 2) & ~0xFFFFFu;
++            if (max_lin < 0x200000u)
++               max_lin = 0x200000u;
++            if (__linear_heap_size > max_lin)
++               __linear_heap_size = max_lin;
++         }
++      }
++   }
+ 
+-   /* Allocate the linear heap */
+-   svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE);
++   /* Allocate the linear heap (step down in 1 MB chunks; zero both on total fail) */
++   if (__linear_heap_size >= 0x200000u)
++   {
++      bool lin_ok = false;
++      while (__linear_heap_size >= 0x200000u)
++      {
++         if (R_SUCCEEDED(svcControlMemory(&__linear_heap, 0x0, 0x0, __linear_heap_size,
++               MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE)))
++         {
++            lin_ok = true;
++            break;
++         }
++         __linear_heap_size -= 0x100000u;
++      }
++      if (!lin_ok)
++      {
++         __linear_heap      = 0;
++         __linear_heap_size = 0;
++      }
++   }
++   else
++   {
++      __linear_heap      = 0;
++      __linear_heap_size = 0;
++   }
++
++   /* Pre-allocate remaining commit room (minus CTR_COMMIT_HEADROOM) as one
++    * contiguous application heap, clamped to real 3DS OS_HEAP_AREA_END, so
++    * adjacent virtual heap pages stay physically contiguous in FCRAM.
++    * _sbrk_r can still grow past this via ctr_linear_free_pages() if needed. */
++   remaining = ctr_query_commit_remaining();
++   if (remaining > CTR_COMMIT_HEADROOM)
++   {
++      const u32 heap_max = OS_HEAP_AREA_END - __heapBase;
++      u32 heap_pre = (remaining - CTR_COMMIT_HEADROOM) & ~0xFFFu;
++      if (heap_pre > heap_max)
++         heap_pre = heap_max;
++      while (heap_pre >= 0x100000u)
++      {
++         if (R_SUCCEEDED(svcControlMemory(&tmp, __heapBase, 0x0, heap_pre,
++               MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE)))
++         {
++            __heap_size = heap_pre;
++            break;
++         }
++         heap_pre -= 0x100000u;
++      }
++   }
++
++   ctr_linear_lock_init();
+ 
+ #ifdef USE_CTRULIB_2
+    /* Mappable allocator init */
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+ #endif
+ 
+-   /* Set up newlib heap */
+-   fake_heap_end = (char*)0x13F00000;
++   /* Set up newlib heap within real 3DS OS_HEAP_AREA */
++   fake_heap_end = (char*)(uintptr_t)OS_HEAP_AREA_END;
+ }
+ 
++#ifndef CTR_HOST_UNIT_TEST
+ void __attribute__((weak)) __libctru_init(void (*retAddr)(void))
+ {
+    /* Store the return address */
+@@ -335,3 +453,4 @@ long sysconf(int name)
+ 
+    return -1;
+ }
++#endif
