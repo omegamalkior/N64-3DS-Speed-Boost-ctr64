@@ -425,7 +425,7 @@ void *ctr64_ra_load_rom(const char *path, size_t *size_out)
                                                   * list's RDP is "done" when the thread is (gfx_async.c) */
         ctr64_speed_behind = true;
     }
-    g_settings.threaded_audio = false;
+    g_settings.threaded_audio = dev_file_early("audiothread.txt"); /* off by default in RA: Core 2 audio preempts parked video worker */
     g_settings.frameskip = 0;          /* RetroArch has its own frame skipping */
     g_settings.speed_limit = false;    /* RetroArch paces the frames */
     g_settings.remember_blocks = false;
@@ -661,7 +661,8 @@ bool ctr64_ra_run_end(const void **frame, unsigned *w, unsigned *h, size_t *pitc
     return frame_ready;
 }
 
-/* ---- audio: the game's rate -> 44.1 kHz (linear interpolation, 16.16 fixed point) ---------- */
+/* ---- audio: the game's rate -> 32728 Hz (3DS native NDSP rate, linear 16.16 fixed point) --- */
+#define CTR_RA_AUDIO_RATE 32728
 extern retro_audio_sample_batch_t audio_batch_cb;
 static int16_t g_aout[2048 * 2];
 static uint32_t g_apos;            /* 16.16 position into the input, relative to g_aprev */
@@ -671,7 +672,7 @@ void ctr64_audio_push(const int16_t *in, size_t count, unsigned rate)
 {
     if (!audio_batch_cb || !count || !rate)
         return;
-    const uint32_t step = (uint32_t)(((uint64_t)rate << 16) / 44100);
+    const uint32_t step = (uint32_t)(((uint64_t)rate << 16) / CTR_RA_AUDIO_RATE);
     size_t n = 0;
     /* sample k of the input: k = 0 is g_aprev, k >= 1 is in[k - 1] */
     while (1) {

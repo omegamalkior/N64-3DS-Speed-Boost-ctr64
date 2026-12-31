@@ -32,7 +32,7 @@ static LightLock g_lock;
 #define WAKE_RECHECK_NS 1000000LL
 static CondVar g_changed;
 static Thread g_thread;
-static bool g_running, g_quit, g_set_up;
+static bool g_running, g_quit, g_set_up, g_tried;
 static volatile unsigned g_put, g_got; /* tasks queued / done */
 /* The task's audio command list, copied when it is queued: Mario in the Multiverse rewrites the
  * list's memory as soon as the task has started (on an N64 the RSP has read its first commands by
@@ -81,10 +81,9 @@ static void worker(void *arg)
 
 static bool start(void)
 {
-    static bool tried;
-    if (g_running || tried)
+    if (g_running || g_tried)
         return g_running;
-    tried = true;
+    g_tried = true;
     bool new3ds = false;
     APT_CheckNew3DS(&new3ds);
     extern bool ctr64_sim_o3ds(void);
@@ -100,7 +99,7 @@ static bool start(void)
             return false;
         fclose(on);
         if (ctr64_gfx_worker_core < 0) {
-            tried = false; /* the video worker may start later (gfx_async.c retries) */
+            g_tried = false; /* the video worker may start later (gfx_async.c retries) */
             return false;
         }
         LightLock_Init(&g_lock);
@@ -233,8 +232,12 @@ void ctr64_audio_async_abandon(void)
 
 void ctr64_audio_async_stop(void)
 {
-    if (!g_running)
+    if (!g_running) {
+        g_tried = false;
+        g_quit = false;
+        g_set_up = false;
         return;
+    }
     wait_done();
     LightLock_Lock(&g_lock);
     g_quit = true;
@@ -243,4 +246,7 @@ void ctr64_audio_async_stop(void)
     threadJoin(g_thread, U64_MAX);
     threadFree(g_thread);
     g_running = false;
+    g_quit = false;
+    g_tried = false;
+    g_set_up = false;
 }

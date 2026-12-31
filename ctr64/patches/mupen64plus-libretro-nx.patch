@@ -995,6 +995,54 @@ index 5dd846b..38e2130 100644
  }
  
  EXPORT void CALL gln64ViStatusChanged (void)
+diff --git a/GLideN64/src/Ctr64Prof.h b/GLideN64/src/Ctr64Prof.h
+new file mode 100644
+index 0000000..7c0156a
+--- /dev/null
++++ b/GLideN64/src/Ctr64Prof.h
+@@ -0,0 +1,42 @@
++#pragma once
++/* ctr64 profiling: inclusive time per scope, read by ctr64's stats.log (ctr64/src/main.c) */
++#ifdef __3DS__
++extern "C" unsigned long long svcGetSystemTick(void);
++extern "C" unsigned long long ctr64_prof_ticks[48];
++extern "C" unsigned int ctr64_prof_calls[48];
++extern "C" unsigned long long ctr64_prof_total[48]; /* never reset: per-VI deltas (prof.c) */
++extern "C" int ctr64_prof_on; /* timers on: each tick read is a kernel call, thousands per frame */
++struct Ctr64ProfScope {
++	int id;
++	unsigned long long t0;
++	unsigned weight;
++	/* each tick read is a kernel call (~13 scopes per draw): past 240 calls in the stats window
++	 * (main.c resets the counts every 60 VIs) only every 4th call is timed, counted 4 times */
++	explicit Ctr64ProfScope(int _id) : id(_id), t0(0), weight(0)
++	{
++		if (!ctr64_prof_on)
++			return;
++		const unsigned c = ctr64_prof_calls[id]++;
++		if (c < 240)
++			weight = 1;
++		else if ((c & 3) == 0)
++			weight = 4;
++		else
++			return;
++		t0 = svcGetSystemTick();
++	}
++	~Ctr64ProfScope() { end(); }
++	void end()
++	{
++		if (t0) {
++			const unsigned long long d = (svcGetSystemTick() - t0) * weight;
++			ctr64_prof_ticks[id] += d;
++			ctr64_prof_total[id] += d;
++			t0 = 0;
++		}
++	}
++};
++#define CTR64_PROF(id) Ctr64ProfScope ctr64_prof_scope_(id)
++#else
++#define CTR64_PROF(id)
++#endif
 diff --git a/GLideN64/src/DepthBuffer.cpp b/GLideN64/src/DepthBuffer.cpp
 index 05cc8fe..47dd49d 100644
 --- a/GLideN64/src/DepthBuffer.cpp
@@ -12648,6 +12696,28 @@ index 137c33d..eb31e8b 100644
  	while (numDWords--) {
  		dest[(destIdx + 3) & destMask] = src[srcIdx++];
  		dest[(destIdx + 2) & destMask] = src[srcIdx++];
+diff --git a/GLideN64/src/ctr64_vtrace.h b/GLideN64/src/ctr64_vtrace.h
+new file mode 100644
+index 0000000..ff3bf34
+--- /dev/null
++++ b/GLideN64/src/ctr64_vtrace.h
+@@ -0,0 +1,16 @@
++#ifndef CTR64_VTRACE_H
++#define CTR64_VTRACE_H
++/* ctr64 video event trace (ctr64/src/vtrace.c, dev switch vtrace.txt, tools/trace/PLAN.md).
++ * Types: 1 VI decision, 2 present, 3 color image, 4 fill rect, 5 display list, 7 present failed
++ * (VI registers unusable: black window), 8 present without a buffer at VI_ORIGIN. */
++#ifdef __3DS__
++#include "Types.h"
++extern "C" {
++extern int ctr64_vtrace_on;
++void ctr64_vtrace(u32 type, u32 a, u32 b, u32 c, u32 d);
++}
++#define CTR64_VTRACE(t, a, b, c, d) do { if (ctr64_vtrace_on) ctr64_vtrace((t), (a), (b), (c), (d)); } while (0)
++#else
++#define CTR64_VTRACE(t, a, b, c, d) do { } while (0)
++#endif
++#endif
 diff --git a/GLideN64/src/gDP.cpp b/GLideN64/src/gDP.cpp
 index adf9d4a..66f4f81 100644
 --- a/GLideN64/src/gDP.cpp
@@ -19897,11 +19967,41 @@ index 4d05aa3..febf090 100644
  "[B4724120C269A1DC86991D34B1561F3D]\n"
  "GoodName=Star Wars Episode I - Battle for Naboo (U) [b1]\n"
 diff --git a/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c b/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c
-index 15a490f..a085ffa 100644
+index 15a490f..d96bea2 100644
 --- a/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c
 +++ b/custom/mupen64plus-core/plugin/audio_libretro/audio_backend_libretro.c
-@@ -283,6 +283,16 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
-       p[i + 1] ^= p[i + 3];
+@@ -273,16 +273,39 @@ static void aiLenChanged(void* user_data, const void* buffer, size_t size)
+    uint8_t *p        = (uint8_t*)buffer;
+ 
+    /* Byte swap - handles endianness and channel order from N64 format */
+-   for (i = 0; i < size; i += 4)
++   if ((((uintptr_t)buffer | size) & 3u) == 0)
+    {
+-      p[i ] ^= p[i + 2];
+-      p[i + 2] ^= p[i ];
+-      p[i ] ^= p[i + 2];
+-      p[i + 1] ^= p[i + 3];
+-      p[i + 3] ^= p[i + 1];
+-      p[i + 1] ^= p[i + 3];
++      uint32_t *w = (uint32_t*)buffer;
++      size_t n    = size >> 2;
++      for (i = 0; i < n; i++)
++      {
++         uint32_t v = w[i];
++         w[i] = (v >> 16) | (v << 16);
++      }
++   }
++   else
++   {
++      for (i = 0; i < size; i += 4)
++      {
++         p[i ] ^= p[i + 2];
++         p[i + 2] ^= p[i ];
++         p[i ] ^= p[i + 2];
++         p[i + 1] ^= p[i + 3];
++         p[i + 3] ^= p[i + 1];
++         p[i + 1] ^= p[i + 3];
++      }
     }
  
 +#if defined(__3DS__)
@@ -19992,7 +20092,7 @@ index d3efd40..109f91d 100644
  }
  
 diff --git a/libretro/libretro.c b/libretro/libretro.c
-index 4a9f129..36c61e4 100644
+index 4a9f129..05e99fa 100644
 --- a/libretro/libretro.c
 +++ b/libretro/libretro.c
 @@ -413,7 +413,9 @@ static bool emu_step_load_data()
@@ -20068,20 +20168,23 @@ index 4a9f129..36c61e4 100644
      info->block_extract = false;
  }
  
-@@ -673,6 +709,12 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+@@ -672,7 +708,15 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+         parallel_get_geometry(&info->geometry);
  #endif
      info->timing.fps = vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype);
-     info->timing.sample_rate = 44100.0;
 +#if defined(CTR64_RA)
++    info->timing.sample_rate = 32728.0;
 +    {
 +        extern void ctr64_ra_geometry(struct retro_game_geometry *g);
 +        ctr64_ra_geometry(&info->geometry);
 +    }
++#else
+     info->timing.sample_rate = 44100.0;
 +#endif
  }
  
  unsigned retro_get_region (void)
-@@ -706,7 +748,11 @@ void retro_init(void)
+@@ -706,7 +750,11 @@ void retro_init(void)
      copy_file(inifile, "mupen64plus.ini");
  
      struct retro_log_callback log;
@@ -20093,7 +20196,7 @@ index 4a9f129..36c61e4 100644
  
      if (environ_cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log))
          log_cb = log.log;
-@@ -725,7 +771,13 @@ void retro_init(void)
+@@ -725,7 +773,13 @@ void retro_init(void)
          initializing = true;
  
          retro_thread = co_active();
@@ -20107,7 +20210,7 @@ index 4a9f129..36c61e4 100644
      }
  
      m64p_error ret = CoreStartup(FRONTEND_API_VERSION, ".", ".", NULL, n64DebugCallback, 0, n64StateCallback);
-@@ -733,15 +785,53 @@ void retro_init(void)
+@@ -733,18 +787,62 @@ void retro_init(void)
          log_cb(RETRO_LOG_ERROR, CORE_NAME ": failed to initialize core (err=%i)\n", ret);
  }
  
@@ -20161,7 +20264,16 @@ index 4a9f129..36c61e4 100644
             CoreDoCommand(M64CMD_ROM_CLOSE, 0, NULL);
         }
      }
-@@ -1982,12 +2072,35 @@ bool retro_load_game(const struct retro_game_info *game)
++#if defined(CTR64_RA)
++    {
++        extern void ctr64_audio_async_stop(void);
++        ctr64_audio_async_stop();
++    }
++#endif
+ 
+     CoreShutdown();
+     deinit_audio_libretro();
+@@ -1982,12 +2080,35 @@ bool retro_load_game(const struct retro_game_info *game)
      }
  #endif
  
@@ -20197,7 +20309,7 @@ index 4a9f129..36c61e4 100644
  
      if(current_rdp_type == RDP_PLUGIN_GLIDEN64 || current_rdp_type == RDP_PLUGIN_PARALLEL)
      {
-@@ -2001,13 +2114,27 @@ bool retro_load_game(const struct retro_game_info *game)
+@@ -2001,13 +2122,27 @@ bool retro_load_game(const struct retro_game_info *game)
         /* Additional check for vioverlay not set at start */
         update_variables(false);
      }
@@ -20226,7 +20338,20 @@ index 4a9f129..36c61e4 100644
  {
      if(current_rdp_type == RDP_PLUGIN_GLIDEN64 && EnableThreadedRenderer)
      {
-@@ -2042,8 +2169,15 @@ void retro_unload_game(void)
+@@ -2034,6 +2169,12 @@ void retro_unload_game(void)
+     }
+ 
+     cleanup_global_paths();
++#if defined(CTR64_RA)
++    {
++        extern void ctr64_audio_finish(void);
++        ctr64_audio_finish();
++    }
++#endif
+     
+     emu_initialized = false;
+     context_setup_first_init = false;
+@@ -2042,8 +2183,15 @@ void retro_unload_game(void)
      retro_savestate_complete = false;
  }
  
@@ -20242,7 +20367,7 @@ index 4a9f129..36c61e4 100644
      libretro_swap_buffer = false;
      static bool updated = false;
  
-@@ -2071,6 +2205,18 @@ void retro_run (void)
+@@ -2071,6 +2219,18 @@ void retro_run (void)
         glsm_ctl(GLSM_CTL_STATE_UNBIND, NULL);
      }
      
@@ -20261,7 +20386,7 @@ index 4a9f129..36c61e4 100644
      if (libretro_swap_buffer)
      {
         if(current_rdp_type == RDP_PLUGIN_GLIDEN64)
-@@ -2100,7 +2246,11 @@ void retro_run (void)
+@@ -2100,8 +2260,16 @@ void retro_run (void)
      }
  }
  
@@ -20271,9 +20396,14 @@ index 4a9f129..36c61e4 100644
  void retro_reset (void)
 +#endif
  {
++#if defined(CTR64_RA)
++    extern void ctr64_rsp_gfx_quiesce(void);
++    ctr64_rsp_gfx_quiesce();
++#endif
      CoreDoCommand(M64CMD_RESET, 0, (void*)0);
  }
-@@ -2135,7 +2285,13 @@ size_t retro_serialize_size (void)
+ 
+@@ -2135,7 +2303,13 @@ size_t retro_serialize_size (void)
      return 16788288 + 1024 + 4 + 4096;
  }
  
@@ -20287,7 +20417,7 @@ index 4a9f129..36c61e4 100644
  {
     if (initializing)
        return false;
-@@ -2153,6 +2309,9 @@ bool retro_serialize(void *data, size_t size)
+@@ -2153,6 +2327,9 @@ bool retro_serialize(void *data, size_t size)
           environ_clear_thread_waits_cb(1, NULL);
        }
        glsm_ctl(GLSM_CTL_STATE_BIND, NULL);
@@ -20297,7 +20427,7 @@ index 4a9f129..36c61e4 100644
     }
  
     while (!retro_savestate_complete)
-@@ -2168,7 +2327,11 @@ bool retro_serialize(void *data, size_t size)
+@@ -2168,7 +2345,11 @@ bool retro_serialize(void *data, size_t size)
     return !!retro_savestate_result;
  }
  
@@ -20309,7 +20439,7 @@ index 4a9f129..36c61e4 100644
  {
     if (initializing)
        return false;
-@@ -2314,3 +2477,44 @@ void event_set_gameshark(int active)
+@@ -2314,3 +2495,44 @@ void event_set_gameshark(int active)
      // notify front-end application that gameshark button state has changed
      StateChanged(M64CORE_INPUT_GAMESHARK, GamesharkActive);
  }

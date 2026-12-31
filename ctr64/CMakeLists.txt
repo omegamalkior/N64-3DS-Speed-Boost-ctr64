@@ -36,8 +36,10 @@ if(CTR64_RETROARCH_CORE)
   target_include_directories(ctr64_ra PRIVATE src ${CMAKE_SOURCE_DIR}/common
     ${CMAKE_SOURCE_DIR}/third_party/mupen64plus-libretro-nx/custom
     ${CMAKE_SOURCE_DIR}/third_party/mupen64plus-libretro-nx/mupen64plus-core/subprojects/md5)
-  target_compile_options(ctr64_ra PRIVATE -Wall -Wno-unused-parameter -O2)
-  set_source_files_properties(src/ctru_abi.c PROPERTIES COMPILE_OPTIONS -fshort-enums)
+  target_compile_options(ctr64_ra PRIVATE -Wall -Wno-unused-parameter -O2 -flto=auto)
+  set_source_files_properties(src/pica/pica.c src/pica/pica_state.c src/gfx_async.c src/audio_async.c src/ra/ra_glue.c
+    PROPERTIES COMPILE_OPTIONS "-O3;-ffast-math;-fomit-frame-pointer")
+  set_source_files_properties(src/ctru_abi.c PROPERTIES COMPILE_OPTIONS "-fshort-enums;-fno-lto")
   target_link_libraries(ctr64_ra PRIVATE ctr64_shaders_bin ctr64_core)
   # one archive for RetroArch: every object of the core, GLideN64, the glue and the shaders
   set(RA_LIB ${CMAKE_CURRENT_BINARY_DIR}/libretro_ctr.a)

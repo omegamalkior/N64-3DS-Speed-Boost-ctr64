@@ -71,8 +71,14 @@ u32 ctr64_mem_reserve_left(void); /* main.c */
 static uint32_t heap_free(void)
 {
     struct mallinfo mi = mallinfo();
-    const char *brk = (const char *)sbrk(0);
-    const uint32_t top = brk && brk < fake_heap_end ? (uint32_t)(fake_heap_end - brk) : 0;
+    const uintptr_t brk = (uintptr_t)sbrk(0);
+#if defined(CTR64_RA)
+    extern u32 __heapBase, __heap_size;
+    const uintptr_t end = (uintptr_t)__heapBase + (uintptr_t)__heap_size;
+#else
+    const uintptr_t end = (uintptr_t)fake_heap_end;
+#endif
+    const uint32_t top = brk && brk < end ? (uint32_t)(end - brk) : 0;
     return top + (uint32_t)mi.fordblks;
 }
 
