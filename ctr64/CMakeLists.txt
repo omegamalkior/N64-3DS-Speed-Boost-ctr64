@@ -3,6 +3,13 @@ enable_language(ASM CXX)
 
 set(CMAKE_C_STANDARD 11)
 
+# -DCTR64_RETROARCH_CORE=ON: the RetroArch 3DS core (libretro_ctr.a for RetroArch's Makefile.ctr)
+# instead of the ctr64 app; everything is built with CTR64_RA (see src/ra/ra_glue.c)
+option(CTR64_RETROARCH_CORE "build the RetroArch 3DS core instead of the app" OFF)
+if(CTR64_RETROARCH_CORE)
+  add_compile_definitions(CTR64_RA=1)
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/core.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/gliden64.cmake)
 
@@ -11,6 +18,37 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/gliden64.cmake)
 # DVLE[2] = rect.v.pica, DVLE[3] = rect.g.pica (2-vtx G_TEXRECT quad expansion)
 ctr_add_shader_library(ctr64_shaders shaders/basic.v.pica shaders/gfx.v.pica shaders/rect.v.pica shaders/rect.g.pica)
 dkp_add_embedded_binary_library(ctr64_shaders_bin ctr64_shaders)
+
+if(CTR64_RETROARCH_CORE)
+  add_library(ctr64_ra STATIC
+    src/ctr64_bulk.S
+    src/vtrace.c
+    src/ra/ra_glue.c
+    src/video.c
+    src/settings.c
+    src/frameskip.c
+    src/gfx_async.c
+    src/audio_async.c
+    src/rom_stream.c
+    src/ctru_abi.c
+    src/pica/pica.c
+    src/pica/pica_state.c)
+  target_include_directories(ctr64_ra PRIVATE src ${CMAKE_SOURCE_DIR}/common
+    ${CMAKE_SOURCE_DIR}/third_party/mupen64plus-libretro-nx/custom
+    ${CMAKE_SOURCE_DIR}/third_party/mupen64plus-libretro-nx/mupen64plus-core/subprojects/md5)
+  target_compile_options(ctr64_ra PRIVATE -Wall -Wno-unused-parameter -O2)
+  set_source_files_properties(src/ctru_abi.c PROPERTIES COMPILE_OPTIONS -fshort-enums)
+  target_link_libraries(ctr64_ra PRIVATE ctr64_shaders_bin ctr64_core)
+  # one archive for RetroArch: every object of the core, GLideN64, the glue and the shaders
+  set(RA_LIB ${CMAKE_CURRENT_BINARY_DIR}/libretro_ctr.a)
+  add_custom_command(OUTPUT ${RA_LIB}
+    COMMAND ${CMAKE_COMMAND} -E remove -f ${RA_LIB}
+    COMMAND sh -c "printf 'CREATE ${RA_LIB}\\nADDLIB $<TARGET_FILE:ctr64_core>\\nADDLIB $<TARGET_FILE:ctr64_gliden64>\\nADDLIB $<TARGET_FILE:ctr64_ra>\\nSAVE\\nEND\\n' | ${CMAKE_AR} -M"
+    DEPENDS ctr64_core ctr64_gliden64 ctr64_ra
+    VERBATIM)
+  add_custom_target(retroarch_core ALL DEPENDS ${RA_LIB})
+  return()
+endif()
 
 add_executable(ctr64
   src/main.c
@@ -82,6 +120,9 @@ option(CTR64_MEMCPY_PROF "count memcpy bytes per caller" OFF)
 if(CTR64_MEMCPY_PROF)
   target_compile_definitions(ctr64 PRIVATE CTR64_MEMCPY_PROF=1)
   target_link_options(ctr64 PRIVATE -Wl,--wrap=memcpy)
+else()
+  target_sources(ctr64 PRIVATE src/ctr64_bulk.S)
+  target_link_options(ctr64 PRIVATE -Wl,--wrap=memcpy -Wl,--wrap=memset)
 endif()
 
 # development: remote test mode (src/remote.c: with remote.txt on the SD card the PC sends files,
@@ -129,9 +170,12 @@ ctr_create_3dsx(ctr64 SMDH ctr64.smdh)
 
 # the VRU phoneme model (tools/vru) is .incbin-ed by src/vru_model.S
 set_source_files_properties(src/vru_model.S PROPERTIES
-  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data -Wa,-I${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/vru_model.bin")
 # the title behind a game's HOME Menu icon (forwarder/build.py), .incbin-ed by src/home_icon_data.S
 set_source_files_properties(src/home_icon_data.S PROPERTIES
-  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data -Wa,-I${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/forwarder.bin")
+
+# libctru 2.7.1 names AM command 0x000400C0 AM_DeleteUserTitle.
+set_property(SOURCE src/home_icon.c APPEND PROPERTY COMPILE_DEFINITIONS AM_DeleteAppTitle=AM_DeleteUserTitle)

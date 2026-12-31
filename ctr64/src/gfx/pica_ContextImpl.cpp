@@ -61,6 +61,20 @@ extern "C" {
 #include "Ctr64Prof.h"
 extern "C" {
 #include "prof.h"
+
+/* RetroArch core: GPU work is done inside these scopes, so the graphics thread can be parked
+ * between them while RetroArch uses the GPU (ra/ra_glue.c). Nothing in the ctr64 app. */
+#if defined(CTR64_RA)
+extern "C" void ctr64_gpu_gate_enter(void);
+extern "C" void ctr64_gpu_gate_leave(void);
+struct Ctr64GpuScope {
+    Ctr64GpuScope() { ctr64_gpu_gate_enter(); }
+    ~Ctr64GpuScope() { ctr64_gpu_gate_leave(); }
+};
+#define CTR64_GPU_SCOPE() Ctr64GpuScope ctr64_gpu_scope_
+#else
+#define CTR64_GPU_SCOPE() ((void)0)
+#endif
 }
 #undef u8
 #undef u16
@@ -585,11 +599,13 @@ void fetch_all(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     if (format == CF_RGBA || (format != CF_RGB && format != CF_RED && format != CF_LUMINANCE && format != CF_RG)) {
         /* bytes R, G, B, A -> 0xRRGGBBAA: a byte swap of the little-endian word */
         const u32 *s = reinterpret_cast<const u32 *>(src);
-        for (u32 i = 0; i < n; i++) {
-            if ((i & 7) == 0)
-                __builtin_prefetch(s + i + 16, 0, 0);
-            out[i] = __builtin_bswap32(s[i]);
+        u32 i = 0;
+        for (; n - i >= 8; i += 8) {
+            if (n - i > 16) __builtin_prefetch(s + i + 16, 0, 0);
+            for (unsigned k = 0; k < 8; k++)
+                out[i + k] = __builtin_bswap32(s[i + k]);
         }
+        for (; i < n; ++i) out[i] = __builtin_bswap32(s[i]);
         return;
     }
     for (u32 i = 0; i < n; i++)
@@ -600,6 +616,22 @@ bool fits_all(GPU_TEXCOLOR f, const u32 *px, u32 n)
 {
     if (f == GPU_RGBA8)
         return true;
+    /* Check whole groups without a format switch per texel. Fail as soon as
+     * one group loses a bit. For 5551, each low RGB triplet must repeat the
+     * top triplet, and only alpha 0 and 255 survive. */
+    if (f == GPU_RGBA5551) {
+        while (n >= 8) {
+            u32 rgb = 0, alpha = 0;
+            for (unsigned k = 0; k < 8; ++k) {
+                const u32 v = px[k];
+                rgb |= v ^ (v >> 5);
+                alpha |= v + 1;
+            }
+            if ((rgb & 0x07070700u) || (alpha & 0xFEu)) return false;
+            px += 8;
+            n -= 8;
+        }
+    }
     for (u32 i = 0; i < n; i++)
         if (!texel_fits(f, px[i]))
             return false;
@@ -663,12 +695,10 @@ void fetch_all_fast(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     switch (type) {
     case DT_US_5551:
         for (u32 i = 0; i < n; i++) {
-            if ((i & 15) == 0)
-                __builtin_prefetch(s + i + 32, 0, 0);
             const u32 v = s[i];
-            const u32 r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
-            out[i] = ((r << 3) | (r >> 2)) << 24 | ((g << 3) | (g >> 2)) << 16 | ((b << 3) | (b >> 2)) << 8 |
-                     (0u - (v & 1)) >> 24;
+            /* Put all three 5-bit channels in place before expanding them. */
+            const u32 c = ((v & 0xf800u) << 16) | ((v & 0x07c0u) << 13) | ((v & 0x003eu) << 10);
+            out[i] = c | ((c >> 5) & 0x07070700u) | ((0u - (v & 1u)) & 255u);
         }
         return;
     case DT_US_4444:
@@ -1209,8 +1239,12 @@ constexpr float k_depth_scale = -(1.0f - 1.0f / 32768.0f);
 const float k_poly_offset = -3.0f / 65536.0f;
 constexpr float k_poly_factor = -3.0f;
 
+#if defined(CTR64_RA)
+constexpr u32 WINDOW_W = 320, WINDOW_H = 240; /* RetroArch core: the 4:3 image (pica_DisplayWindow.cpp) */
+#else
 #define WINDOW_W (video_width())
 constexpr u32 WINDOW_H = 240;
+#endif
 constexpr u32 TEX_WINDOW_COLOR = 0xFFFF0001u, TEX_WINDOW_DEPTH = 0xFFFF0002u;
 
 /* ---- the context ---------------------------------------------------------------------------- */
@@ -1404,7 +1438,11 @@ private:
     bool m_remapViewport = false;
     bool m_noViewportRemap = false, m_loggedViewportRemap = false;
     float m_viewportMap[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+#if defined(CTR64_RA)
+    bool m_winRot = false; /* RetroArch core: RetroArch reads the 320x240 window as is (pica_untile_rgb565_async) */
+#else
     bool m_winRot = true;
+#endif
     void allocStorage(Tex &t, bool vram, bool reuse = false, bool zero = true);
     void moveToVram(u32 id, bool copy = true);
     void gtDraw(int kind);
@@ -2001,6 +2039,7 @@ void set_current_program(const CombinerProgram *p, Kind k)
 
 void ContextImplPica::init()
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: init");
     ctr64_time_mark("gfx: init");
     SlowStep slow("init", 0);
@@ -2320,6 +2359,7 @@ void ContextImplPica::init()
 
 void ContextImplPica::destroy()
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: destroy");
     pica_flush();
@@ -2383,6 +2423,7 @@ u32 ContextImplPica::isEnabled(EnableParam p)
 
 void ContextImplPica::clearColorBuffer(f32 r, f32 g, f32 b, f32 a)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: clearColorBuffer");
     if (m_drawFbo != 0) /* an N64 frame buffer, not the window GLideN64 clears at each present */
@@ -2438,6 +2479,7 @@ void ContextImplPica::clearTarget(Fbo &f, u32 rgba)
 
 void ContextImplPica::clearDepthBuffer()
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: clearDepthBuffer");
     /* never dropped in a skipped frame (skipDraw): a game often clears the depth for its next picture
@@ -2470,6 +2512,7 @@ void ContextImplPica::clearDepthBuffer()
 
 ObjectHandle ContextImplPica::createTexture(Parameter)
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: createTexture");
     u32 id = m_nextTex++;
     m_tex[id] = Tex();
@@ -2478,6 +2521,7 @@ ObjectHandle ContextImplPica::createTexture(Parameter)
 
 void ContextImplPica::deleteTexture(ObjectHandle name)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: deleteTexture");
     u32 id = u32(name);
@@ -2538,9 +2582,16 @@ static const u32 k_linear_margin = 256 * 1024;
 
 static void *linear_alloc_safe(u32 bytes, u32 align)
 {
+#if defined(CTR64_RA)
+    /* RetroArch replaces libctru's linear allocator (os/ctr/ctr_linear.c): it has no such
+     * re-initialisation, and its linearSpaceFree() counts only the never-used space at the top,
+     * not freed blocks, so the check below would refuse memory that is there */
+    return linearMemAlign(bytes, align);
+#else
     if ((u64)bytes + k_linear_margin + align > linearSpaceFree())
         return nullptr;
     return linearMemAlign(bytes, align);
+#endif
 }
 extern "C" bool ctr64_xlinear_free(void *p);
 extern "C" bool ctr64_mem_grant_gpu(void);
@@ -3059,6 +3110,7 @@ void ContextImplPica::keepInVram(Fbo &f, int use)
 
 void ContextImplPica::init2DTexture(const Context::InitTextureParams &p)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CTR64_PROF(25);
     CRUMB("gfx: init2DTexture");
@@ -3347,6 +3399,7 @@ const u32 k_orphan_max_bytes = 1024 * 1024;
 
 void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: update2DTexture");
     ctr64_fb_copies++;
@@ -3528,7 +3581,9 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
     px.resize((size_t)p.width * p.height);
     Ctr64ProfScope fetch_scope(36);
     fetch_all_fast(static_cast<const u8 *>(p.data), (u32)px.size(), u32(p.format), u32(p.dataType), px.data());
-    const bool fits = fits_all(t->fmt, px.data(), (u32)px.size());
+    const bool fits = (t->fmt == GPU_RGBA5551 && u32(p.dataType) == DT_US_5551) ||
+                      (t->fmt == GPU_RGBA4 && u32(p.dataType) == DT_US_4444) ||
+                      fits_all(t->fmt, px.data(), (u32)px.size());
     fetch_scope.end();
     if (t->vram) {
         /* A frame buffer the GPU keeps in VRAM (MK64 at its start). A CIA has no VRAM mapped: a CPU
@@ -3615,6 +3670,7 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
 
 void ContextImplPica::setTextureParameters(const Context::TexParameters &p)
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: setTextureParameters");
     Tex *t = tex(u32(p.handle));
     u32 unit = u32(p.textureUnitIndex);
@@ -3649,6 +3705,7 @@ void ContextImplPica::setTextureParameters(const Context::TexParameters &p)
 
 void ContextImplPica::bindTexture(const Context::BindTextureParameters &p)
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: bindTexture");
     u32 unit = u32(p.textureUnitIndex);
     if (m_rbCount && unit < 2 && m_unit[unit] != u32(p.texture))
@@ -3661,6 +3718,7 @@ void ContextImplPica::bindTexture(const Context::BindTextureParameters &p)
 
 ObjectHandle ContextImplPica::createFramebuffer()
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: createFramebuffer");
     u32 id = m_nextFbo++;
     m_fbo[id] = Fbo();
@@ -3669,6 +3727,7 @@ ObjectHandle ContextImplPica::createFramebuffer()
 
 void ContextImplPica::deleteFramebuffer(ObjectHandle name)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: deleteFramebuffer");
     u32 id = u32(name);
@@ -3683,6 +3742,7 @@ void ContextImplPica::deleteFramebuffer(ObjectHandle name)
 
 void ContextImplPica::bindFramebuffer(BufferTargetParam target, ObjectHandle name)
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: bindFramebuffer");
     u32 id = u32(name);
     Fbo *fPtr = &m_window;
@@ -3726,6 +3786,7 @@ void ContextImplPica::rebuildFbo(Fbo &f)
 
 void ContextImplPica::addFrameBufferRenderTarget(const Context::FrameBufferRenderTarget &p)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CRUMB("gfx: addFrameBufferRenderTarget");
     /* GL's glFramebufferTexture2D path binds the frame buffer first, and GLideN64 counts on it: a
@@ -3751,6 +3812,7 @@ void ContextImplPica::addFrameBufferRenderTarget(const Context::FrameBufferRende
 
 void ContextImplPica::initRenderbuffer(const Context::InitRenderbufferParams &p)
 {
+    CTR64_GPU_SCOPE();
     CRUMB("gfx: initRenderbuffer");
     Tex *t = tex(u32(p.handle));
     if (!t)
@@ -3771,6 +3833,7 @@ void ContextImplPica::initRenderbuffer(const Context::InitRenderbufferParams &p)
 
 CombinerProgram *ContextImplPica::createCombinerProgram(Combiner &color, Combiner &alpha, const CombinerKey &key)
 {
+    CTR64_GPU_SCOPE();
     u32 inputs = 0;
     if (key.getCycleType() != G_CYC_2CYCLE) {
         inputs |= collect_inputs(alpha.stage[0], correct_first);
@@ -6175,6 +6238,7 @@ void ContextImplPica::flushRectBatch()
 
 void ContextImplPica::drawTriangles(const Context::DrawTriangleParameters &p)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     if (m_drawFbo == 0)
         ctr64_vtrace(12, ctr64_video_frames + 1, 0, p.verticesCount, gDP.colorImage.address);
@@ -7039,6 +7103,7 @@ static float nearest_bias(const graphics::Context::DrawRectParameters &p, u32 u,
 
 void ContextImplPica::drawRects(const Context::DrawRectParameters &p)
 {
+    CTR64_GPU_SCOPE();
     DrawTimer timer;
     if (m_drawFbo == 0)
         ctr64_vtrace(12, ctr64_video_frames + 1, 1, p.verticesCount, gDP.colorImage.address);
@@ -7844,6 +7909,7 @@ void ContextImplPica::redrawWindow()
 void ContextImplPica::present()
 {
     ctr64_vtrace(10, ctr64_video_frames + 1, m_winRot ? 1u : 0u, 0, 0);
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     if (!m_wantPot.empty()) {
         ensureFrame();
@@ -8003,6 +8069,7 @@ void ContextImplPica::present()
  * Windows reference build whether or not this VI presented. */
 void ContextImplPica::endVI()
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     const u32 vi = ++ctr64_video_frames;
     ctr64_vtrace(9, vi, 0, 0, 0);
@@ -8130,11 +8197,51 @@ template <bool PmBlue>
 static inline u16 to_rgba5551(u32 v) /* 0xRRGGBBAA */
 {
     if (PmBlue) {
+#if defined(__arm__) && defined(__ARM_FEATURE_SIMD32) && !defined(__thumb__)
+        /* The correction saturates in the blue lane only. Blue 0 and 252-255
+         * keep their original top five bits, just as in the scalar path. */
+        __asm__("uqadd8 %0, %1, %2" : "=r"(v) : "r"(v), "r"(0x400u));
+#else
         const u32 b = (v >> 8) & 0xFF;
         if (b > 0x00 && b <= 0xFB)
             v += 0x400;
+#endif
     }
     return (u16)(((v >> 16) & 0xF800) | ((v >> 13) & 0x07C0) | ((v >> 10) & 0x3E) | ((v & 0xFF) != 0));
+}
+
+/* Conversion of a linear strip. Matching pairs in flat areas are converted
+ * once per eight-pixel group. Every source word is compared, even for clears.
+ * Keep the odd edges scalar and start word writes only at aligned addresses. */
+template <bool PmBlue>
+static void read_row_5551(const u32 *src, u16 *dst, u32 count)
+{
+    if (count && (reinterpret_cast<uintptr_t>(dst) & 3)) {
+        *dst++ = to_rgba5551<PmBlue>(*src++);
+        --count;
+    }
+    while (count >= 8) {
+        if (count > 16) __builtin_prefetch(src + 16, 0, 0);
+        const u32 a = src[0], b = src[1];
+        const u32 pair = to_rgba5551<PmBlue>(a) | (static_cast<u32>(to_rgba5551<PmBlue>(b)) << 16);
+        const u32 diff = (src[2] ^ a) | (src[3] ^ b) | (src[4] ^ a) | (src[5] ^ b) |
+                         (src[6] ^ a) | (src[7] ^ b);
+        u32 *out = reinterpret_cast<u32 *>(dst);
+        out[0] = pair;
+        if (diff == 0) {
+            out[1] = pair;
+            out[2] = pair;
+            out[3] = pair;
+        } else {
+            for (unsigned k = 1; k < 4; ++k)
+                out[k] = to_rgba5551<PmBlue>(src[2*k]) |
+                         (static_cast<u32>(to_rgba5551<PmBlue>(src[2*k+1])) << 16);
+        }
+        src += 8;
+        dst += 8;
+        count -= 8;
+    }
+    for (u32 k = 0; k < count; ++k) dst[k] = to_rgba5551<PmBlue>(src[k]);
 }
 
 /* RGBA8 render targets: the GPU untiles the 8-row strips holding GL rows y0..y0+h-1 (storage
@@ -8205,23 +8312,9 @@ static const u8 *convert_read(const u32 *lin, const ReadJob &j, std::vector<u8> 
             const u32 *src = lin + (size_t)(j.th - 1 - j.y0 - y - j.s0) * j.tw + j.x0;
             u16 *dst = reinterpret_cast<u16 *>(&out[(size_t)y * w * 2]);
             if (j.pm_blue)
-                for (u32 x = 0; x < j.ww; x++) {
-                    if ((x & 7) == 0)
-                        __builtin_prefetch(src + x + 16, 0, 0);
-                    dst[x] = to_rgba5551<true>(src[x]);
-                }
-            else {
-                u32 x = 0;
-                if ((reinterpret_cast<uintptr_t>(dst) & 3) == 0) /* two pixels per word store */
-                    for (; x + 2 <= j.ww; x += 2) {
-                        if ((x & 7) == 0)
-                            __builtin_prefetch(src + x + 16, 0, 0);
-                        *reinterpret_cast<u32 *>(dst + x) =
-                            to_rgba5551<false>(src[x]) | ((u32)to_rgba5551<false>(src[x + 1]) << 16);
-                    }
-                for (; x < j.ww; x++)
-                    dst[x] = to_rgba5551<false>(src[x]);
-            }
+                read_row_5551<true>(src, dst, j.ww);
+            else
+                read_row_5551<false>(src, dst, j.ww);
             std::fill(dst + j.ww, dst + w, (u16)0);
         }
         std::fill(out.begin() + (size_t)j.hh * w * 2, out.end(), 0);
@@ -8279,6 +8372,7 @@ AsyncReadback::~AsyncReadback()
 const u8 *ContextImplPica::readTextureAsync(CachedTexture *ct, s32 x0, s32 y0, u32 w, u32 h, AsyncReadback &a,
                                             std::vector<u8> &out)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CTR64_PROF(19);
     Tex *t = ct ? tex(u32(ct->name)) : nullptr;
@@ -8317,6 +8411,7 @@ const u8 *ContextImplPica::readTextureAsync(CachedTexture *ct, s32 x0, s32 y0, u
 
 const u8 *ContextImplPica::readTexture(CachedTexture *ct, s32 x0, s32 y0, u32 w, u32 h, std::vector<u8> &out)
 {
+    CTR64_GPU_SCOPE();
     flushRectBatch();
     CTR64_PROF(19);
     CRUMB("gfx: readTexture");
@@ -8508,6 +8603,7 @@ std::vector<u8> g_readback; /* shared by all PicaColorBufferReaders */
 
 const u8 *PicaColorBufferReader::readPixels(s32 x0, s32 y0, u32 width, u32 height, u32, bool sync)
 {
+    CTR64_GPU_SCOPE();
     if (!g_ctx)
         return nullptr;
     if (!sync)
