@@ -585,11 +585,13 @@ void fetch_all(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     if (format == CF_RGBA || (format != CF_RGB && format != CF_RED && format != CF_LUMINANCE && format != CF_RG)) {
         /* bytes R, G, B, A -> 0xRRGGBBAA: a byte swap of the little-endian word */
         const u32 *s = reinterpret_cast<const u32 *>(src);
-        for (u32 i = 0; i < n; i++) {
-            if ((i & 7) == 0)
-                __builtin_prefetch(s + i + 16, 0, 0);
-            out[i] = __builtin_bswap32(s[i]);
+        u32 i = 0;
+        for (; n - i >= 8; i += 8) {
+            if (n - i > 16) __builtin_prefetch(s + i + 16, 0, 0);
+            for (unsigned k = 0; k < 8; k++)
+                out[i + k] = __builtin_bswap32(s[i + k]);
         }
+        for (; i < n; ++i) out[i] = __builtin_bswap32(s[i]);
         return;
     }
     for (u32 i = 0; i < n; i++)
@@ -600,6 +602,22 @@ bool fits_all(GPU_TEXCOLOR f, const u32 *px, u32 n)
 {
     if (f == GPU_RGBA8)
         return true;
+    /* Check whole groups without a format switch per texel. Fail as soon as
+     * one group loses a bit. For 5551, each low RGB triplet must repeat the
+     * top triplet, and only alpha 0 and 255 survive. */
+    if (f == GPU_RGBA5551) {
+        while (n >= 8) {
+            u32 rgb = 0, alpha = 0;
+            for (unsigned k = 0; k < 8; ++k) {
+                const u32 v = px[k];
+                rgb |= v ^ (v >> 5);
+                alpha |= v + 1;
+            }
+            if ((rgb & 0x07070700u) || (alpha & 0xFEu)) return false;
+            px += 8;
+            n -= 8;
+        }
+    }
     for (u32 i = 0; i < n; i++)
         if (!texel_fits(f, px[i]))
             return false;
@@ -663,12 +681,10 @@ void fetch_all_fast(const u8 *src, u32 n, u32 format, u32 type, u32 *out)
     switch (type) {
     case DT_US_5551:
         for (u32 i = 0; i < n; i++) {
-            if ((i & 15) == 0)
-                __builtin_prefetch(s + i + 32, 0, 0);
             const u32 v = s[i];
-            const u32 r = (v >> 11) & 31, g = (v >> 6) & 31, b = (v >> 1) & 31;
-            out[i] = ((r << 3) | (r >> 2)) << 24 | ((g << 3) | (g >> 2)) << 16 | ((b << 3) | (b >> 2)) << 8 |
-                     (0u - (v & 1)) >> 24;
+            /* Put all three 5-bit channels in place before expanding them. */
+            const u32 c = ((v & 0xf800u) << 16) | ((v & 0x07c0u) << 13) | ((v & 0x003eu) << 10);
+            out[i] = c | ((c >> 5) & 0x07070700u) | ((0u - (v & 1u)) & 255u);
         }
         return;
     case DT_US_4444:
@@ -3528,7 +3544,9 @@ void ContextImplPica::update2DTexture(const Context::UpdateTextureDataParams &p)
     px.resize((size_t)p.width * p.height);
     Ctr64ProfScope fetch_scope(36);
     fetch_all_fast(static_cast<const u8 *>(p.data), (u32)px.size(), u32(p.format), u32(p.dataType), px.data());
-    const bool fits = fits_all(t->fmt, px.data(), (u32)px.size());
+    const bool fits = (t->fmt == GPU_RGBA5551 && u32(p.dataType) == DT_US_5551) ||
+                      (t->fmt == GPU_RGBA4 && u32(p.dataType) == DT_US_4444) ||
+                      fits_all(t->fmt, px.data(), (u32)px.size());
     fetch_scope.end();
     if (t->vram) {
         /* A frame buffer the GPU keeps in VRAM (MK64 at its start). A CIA has no VRAM mapped: a CPU
@@ -8130,11 +8148,51 @@ template <bool PmBlue>
 static inline u16 to_rgba5551(u32 v) /* 0xRRGGBBAA */
 {
     if (PmBlue) {
+#if defined(__arm__) && defined(__ARM_FEATURE_SIMD32) && !defined(__thumb__)
+        /* The correction saturates in the blue lane only. Blue 0 and 252-255
+         * keep their original top five bits, just as in the scalar path. */
+        __asm__("uqadd8 %0, %1, %2" : "=r"(v) : "r"(v), "r"(0x400u));
+#else
         const u32 b = (v >> 8) & 0xFF;
         if (b > 0x00 && b <= 0xFB)
             v += 0x400;
+#endif
     }
     return (u16)(((v >> 16) & 0xF800) | ((v >> 13) & 0x07C0) | ((v >> 10) & 0x3E) | ((v & 0xFF) != 0));
+}
+
+/* Conversion of a linear strip. Matching pairs in flat areas are converted
+ * once per eight-pixel group. Every source word is compared, even for clears.
+ * Keep the odd edges scalar and start word writes only at aligned addresses. */
+template <bool PmBlue>
+static void read_row_5551(const u32 *src, u16 *dst, u32 count)
+{
+    if (count && (reinterpret_cast<uintptr_t>(dst) & 3)) {
+        *dst++ = to_rgba5551<PmBlue>(*src++);
+        --count;
+    }
+    while (count >= 8) {
+        if (count > 16) __builtin_prefetch(src + 16, 0, 0);
+        const u32 a = src[0], b = src[1];
+        const u32 pair = to_rgba5551<PmBlue>(a) | (static_cast<u32>(to_rgba5551<PmBlue>(b)) << 16);
+        const u32 diff = (src[2] ^ a) | (src[3] ^ b) | (src[4] ^ a) | (src[5] ^ b) |
+                         (src[6] ^ a) | (src[7] ^ b);
+        u32 *out = reinterpret_cast<u32 *>(dst);
+        out[0] = pair;
+        if (diff == 0) {
+            out[1] = pair;
+            out[2] = pair;
+            out[3] = pair;
+        } else {
+            for (unsigned k = 1; k < 4; ++k)
+                out[k] = to_rgba5551<PmBlue>(src[2*k]) |
+                         (static_cast<u32>(to_rgba5551<PmBlue>(src[2*k+1])) << 16);
+        }
+        src += 8;
+        dst += 8;
+        count -= 8;
+    }
+    for (u32 k = 0; k < count; ++k) dst[k] = to_rgba5551<PmBlue>(src[k]);
 }
 
 /* RGBA8 render targets: the GPU untiles the 8-row strips holding GL rows y0..y0+h-1 (storage
@@ -8205,23 +8263,9 @@ static const u8 *convert_read(const u32 *lin, const ReadJob &j, std::vector<u8> 
             const u32 *src = lin + (size_t)(j.th - 1 - j.y0 - y - j.s0) * j.tw + j.x0;
             u16 *dst = reinterpret_cast<u16 *>(&out[(size_t)y * w * 2]);
             if (j.pm_blue)
-                for (u32 x = 0; x < j.ww; x++) {
-                    if ((x & 7) == 0)
-                        __builtin_prefetch(src + x + 16, 0, 0);
-                    dst[x] = to_rgba5551<true>(src[x]);
-                }
-            else {
-                u32 x = 0;
-                if ((reinterpret_cast<uintptr_t>(dst) & 3) == 0) /* two pixels per word store */
-                    for (; x + 2 <= j.ww; x += 2) {
-                        if ((x & 7) == 0)
-                            __builtin_prefetch(src + x + 16, 0, 0);
-                        *reinterpret_cast<u32 *>(dst + x) =
-                            to_rgba5551<false>(src[x]) | ((u32)to_rgba5551<false>(src[x + 1]) << 16);
-                    }
-                for (; x < j.ww; x++)
-                    dst[x] = to_rgba5551<false>(src[x]);
-            }
+                read_row_5551<true>(src, dst, j.ww);
+            else
+                read_row_5551<false>(src, dst, j.ww);
             std::fill(dst + j.ww, dst + w, (u16)0);
         }
         std::fill(out.begin() + (size_t)j.hh * w * 2, out.end(), 0);

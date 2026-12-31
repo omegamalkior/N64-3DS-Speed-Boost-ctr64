@@ -82,6 +82,9 @@ option(CTR64_MEMCPY_PROF "count memcpy bytes per caller" OFF)
 if(CTR64_MEMCPY_PROF)
   target_compile_definitions(ctr64 PRIVATE CTR64_MEMCPY_PROF=1)
   target_link_options(ctr64 PRIVATE -Wl,--wrap=memcpy)
+else()
+  target_sources(ctr64 PRIVATE src/ctr64_bulk.S)
+  target_link_options(ctr64 PRIVATE -Wl,--wrap=memcpy -Wl,--wrap=memset)
 endif()
 
 # development: remote test mode (src/remote.c: with remote.txt on the SD card the PC sends files,
@@ -129,9 +132,12 @@ ctr_create_3dsx(ctr64 SMDH ctr64.smdh)
 
 # the VRU phoneme model (tools/vru) is .incbin-ed by src/vru_model.S
 set_source_files_properties(src/vru_model.S PROPERTIES
-  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data -Wa,-I${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/vru_model.bin")
 # the title behind a game's HOME Menu icon (forwarder/build.py), .incbin-ed by src/home_icon_data.S
 set_source_files_properties(src/home_icon_data.S PROPERTIES
-  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data"
+  COMPILE_FLAGS "-I${CMAKE_CURRENT_SOURCE_DIR}/data -Wa,-I${CMAKE_CURRENT_SOURCE_DIR}/data"
   OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/data/forwarder.bin")
+
+# libctru 2.7.1 names AM command 0x000400C0 AM_DeleteUserTitle.
+set_property(SOURCE src/home_icon.c APPEND PROPERTY COMPILE_DEFINITIONS AM_DeleteAppTitle=AM_DeleteUserTitle)
